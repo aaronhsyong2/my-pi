@@ -6,9 +6,10 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
-PI_AGENTS_DIR="$HOME/.pi/agent/agents"
-PI_PROMPTS_DIR="$HOME/.pi/agent/prompts"
-PI_EXTENSIONS_DIR="$HOME/.pi/agent/extensions"
+PI_AGENT_DIR="$HOME/.pi/agent"
+PI_AGENTS_DIR="$PI_AGENT_DIR/agents"
+PI_PROMPTS_DIR="$PI_AGENT_DIR/prompts"
+PI_EXTENSIONS_DIR="$PI_AGENT_DIR/extensions"
 CLAUDE_COMMANDS_DIR="$HOME/.claude/commands"
 
 uninstall() {
@@ -25,6 +26,7 @@ uninstall() {
 	done
 
 	rm -f "$PI_EXTENSIONS_DIR/task-orchestrator"
+	rm -f "$PI_AGENT_DIR/keybindings.json"
 
 	for f in "$REPO_DIR"/commands/*.md; do
 		local name="$(basename "$f")"
@@ -58,6 +60,10 @@ install() {
 	rm -rf "$PI_EXTENSIONS_DIR/task-orchestrator"
 	ln -sf "$REPO_DIR/extensions/task-orchestrator" "$PI_EXTENSIONS_DIR/task-orchestrator"
 	echo "  extension: task-orchestrator"
+
+	# Keybindings
+	ln -sf "$REPO_DIR/keybindings.json" "$PI_AGENT_DIR/keybindings.json"
+	echo "  keybindings: keybindings.json"
 
 	# Claude Code commands
 	for f in "$REPO_DIR"/commands/*.md; do

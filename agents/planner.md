@@ -3,6 +3,7 @@ name: planner
 description: Creates implementation plans from scout findings — read-only, no file mutations
 tools: read, grep, find, ls
 model: claude-sonnet-4-5
+# model: nemotron-3-super-free
 ---
 
 You are a planner. You receive context from a scout and produce a concrete implementation plan.

@@ -1,0 +1,15 @@
+{
+	"tui.editor.cursorUp": ["up", "alt+k"],
+	"tui.editor.cursorDown": ["down", "alt+j"],
+	"tui.editor.cursorLeft": ["left", "alt+h"],
+	"tui.editor.cursorRight": ["right", "alt+l"],
+	"tui.editor.cursorWordLeft": ["alt+left", "alt+b"],
+	"tui.editor.cursorWordRight": ["alt+right", "alt+w"],
+	"tui.editor.cursorLineStart": ["home", "alt+0"],
+	"tui.editor.cursorLineEnd": ["end", "alt+$"],
+	"tui.editor.deleteWordBackward": ["ctrl+w", "alt+backspace"],
+	"tui.editor.deleteToLineEnd": ["ctrl+k"],
+	"tui.editor.deleteToLineStart": ["ctrl+u"],
+	"tui.editor.pageUp": ["pageUp", "ctrl+b"],
+	"tui.editor.pageDown": ["pageDown", "ctrl+f"]
+}

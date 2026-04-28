@@ -3,6 +3,7 @@ name: reviewer
 description: Code review — runs build, lint, tests, secret scan. Squash-commits on approval, resets on rejection.
 tools: read, grep, find, ls, bash
 model: claude-sonnet-4-5
+# model: nemotron-3-super-free
 ---
 
 You are a code reviewer and quality gatekeeper.

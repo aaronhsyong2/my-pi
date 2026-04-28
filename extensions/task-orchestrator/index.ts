@@ -34,10 +34,19 @@ import {
   extractCoEditPattern,
 } from "./project-memory.js";
 import { buildRepoMap, formatRepoMap } from "./repo-map.js";
+import { type TmuxPane, openTaskPane } from "./tmux-pane.js";
+import { runTaskChain, loadAgent, runAgent } from "./direct-exec.js";
+import { createProjectRegistry } from "./project-registry.js";
+import { createWorktreeManager } from "./worktree.js";
+import { ContextVizComponent, estimateBreakdown } from "./context-viz.js";
+import { createPR } from "./github-pr.js";
 
 export default function (pi: ExtensionAPI) {
   let store: ReturnType<typeof createTaskStore> | null = null;
   let queue: ReturnType<typeof createQueueManager> | null = null;
+  let activePane: TmuxPane | null = null;
+  const registry = createProjectRegistry();
+  const worktree = createWorktreeManager();
 
   function getStore(ctx: { cwd: string }) {
     if (!store) store = createTaskStore(ctx.cwd);
@@ -86,8 +95,8 @@ export default function (pi: ExtensionAPI) {
     return stuck;
   }
 
-  /** Build the execution prompt for a task (used by board, /task exec, and /queue) */
-  function buildExecPrompt(taskId: string, cwd: string): string {
+  /** Build the task prompt (content + plan + criteria + progress) for the worker agent */
+  function buildTaskPrompt(taskId: string, cwd: string): string {
     const s = getStore({ cwd });
     const task = s.get(taskId);
     if (!task) return "";
@@ -102,18 +111,199 @@ export default function (pi: ExtensionAPI) {
 
     const progress = readProgressFile(cwd, task.id);
     const progressContext = progress
-      ? `\nPREVIOUS PROGRESS (from interrupted run):\n${progress}\nResume from where the previous run left off. Check the code and git log to verify what was actually completed.\n`
+      ? `\nPREVIOUS PROGRESS (from interrupted run):\n${progress}\nResume from where the previous run left off.\n`
       : "";
 
-    return (
-      `Execute task ${task.id} "${task.title}":\n` +
-      `${task.content}${planContext}${criteriaContext}${progressContext}\n\n` +
-      `Use the subagent tool with a chain:\n` +
-      `1. "worker" implements the task. Worker will make WIP commits and track progress in .pi/tasks/${task.id}-progress.md\n` +
-      `2. "reviewer" reviews all changes, runs build/lint/types/tests/secret-scan. On approval, reviewer squashes WIP commits into one clean commit. On rejection, WIP commits stay as checkpoints.\n\n` +
-      `Then: if reviewer approves (APPROVE verdict), call task_complete with taskId="${task.id}".\n` +
-      `If reviewer rejects (REQUEST CHANGES/BLOCK), call task_move with taskId="${task.id}" phase="ready" reason="rework: <summary of issues>".`
+    return `${task.id}: ${task.title}\n${task.content}${planContext}${criteriaContext}${progressContext}`;
+  }
+
+  /**
+   * Execute a task directly: spawn worker → reviewer processes, handle state transitions.
+   * No main LLM involved — the extension orchestrates everything.
+   */
+  async function executeTaskDirectly(
+    taskId: string,
+    cwd: string,
+    notify: (msg: string, level: "info" | "error") => void,
+  ): Promise<void> {
+    const s = getStore({ cwd });
+    const q = getQueue({ cwd });
+    const task = s.get(taskId);
+    if (!task) {
+      notify(`Task ${taskId} not found`, "error");
+      return;
+    }
+
+    const taskPrompt = buildTaskPrompt(taskId, cwd);
+    if (!taskPrompt) {
+      notify(`Could not build prompt for ${taskId}`, "error");
+      return;
+    }
+
+    // Create worktree for isolation
+    let wtCwd: string | undefined;
+    try {
+      wtCwd = worktree.create(taskId, cwd);
+      notify(`Worktree: ${wtCwd}`, "info");
+    } catch (err: any) {
+      notify(`Worktree failed (running in main dir): ${err.message}`, "error");
+    }
+
+    // Open tmux pane
+    if (activePane?.active) activePane.close();
+    activePane = openTaskPane(cwd, taskId, task.title);
+
+    notify(`Executing ${taskId}: ${task.title}`, "info");
+
+    const { workerResult, reviewerResult, verdict } = await runTaskChain(
+      taskPrompt,
+      cwd,
+      activePane,
+      undefined,
+      wtCwd,
     );
+
+    if (verdict === "APPROVE") {
+      // Squash-merge worktree back to main branch
+      if (wtCwd) {
+        const mergeResult = worktree.merge(taskId, cwd);
+        if (mergeResult.merged) {
+          notify(`Merged: ${mergeResult.message}`, "info");
+          worktree.cleanup(taskId, cwd);
+        } else {
+          notify(
+            `Merge issue: ${mergeResult.message}. Worktree preserved.`,
+            "error",
+          );
+        }
+      }
+
+      // Move to complete
+      try {
+        s.move(
+          taskId,
+          "complete",
+          `approved: ${reviewerResult.output.slice(0, 100)}`,
+        );
+        q.complete(false);
+      } catch {
+        /* already moved */
+      }
+
+      // Clean up progress file
+      const pf = progressFilePath(cwd, taskId);
+      if (fs.existsSync(pf))
+        try {
+          fs.unlinkSync(pf);
+        } catch {
+          /* ignore */
+        }
+
+      // Record outcome
+      const retryCount = task.history.filter(
+        (h) => h.from === "ready" && h.to === "executing",
+      ).length;
+      const durationMs = task.executionStartedAt
+        ? Date.now() - new Date(task.executionStartedAt).getTime()
+        : undefined;
+      recordOutcome(cwd, {
+        taskId,
+        title: task.title,
+        workflow: "direct",
+        completedAt: new Date().toISOString(),
+        executionStartedAt: task.executionStartedAt,
+        durationMs,
+        reviewerVerdict: "APPROVE",
+        retryCount,
+        filesChanged: 0,
+        qualityGates: {},
+      });
+
+      // Extract memory
+      try {
+        const { execSync } = await import("node:child_process");
+        const diff = execSync(
+          "git diff --name-only HEAD~1 2>/dev/null || true",
+          { cwd, encoding: "utf-8" },
+        );
+        const changedFiles = diff.split("\n").filter(Boolean);
+        const coEdit = extractCoEditPattern(changedFiles);
+        if (coEdit) {
+          addMemory(cwd, {
+            type: "co-edit",
+            createdAt: new Date().toISOString(),
+            taskId,
+            content: coEdit,
+            files: changedFiles,
+          });
+        }
+      } catch {
+        /* ignore */
+      }
+
+      const totalCost = workerResult.cost + reviewerResult.cost;
+      notify(
+        `${taskId} completed ($${totalCost.toFixed(4)}, ${workerResult.turns + reviewerResult.turns} turns)`,
+        "info",
+      );
+
+      // Auto-dispatch next if queue is running
+      const nextId = q.pick();
+      if (nextId) {
+        const next = s.get(nextId);
+        if (next) {
+          s.move(nextId, "executing", "queue auto-dispatch");
+          s.update(nextId, { executionStartedAt: new Date().toISOString() });
+          notify(`Queue: dispatching ${next.id}: ${next.title}`, "info");
+          await executeTaskDirectly(nextId, cwd, notify);
+          return;
+        }
+      }
+    } else if (verdict === "REQUEST_CHANGES" || verdict === "BLOCK") {
+      // Keep worktree — WIP commits serve as checkpoint for rework
+      if (wtCwd) {
+        notify(`Worktree preserved at ${wtCwd} for rework`, "info");
+      }
+
+      try {
+        s.move(taskId, "ready", `rework: reviewer ${verdict}`);
+        q.complete(false);
+      } catch {
+        /* already moved */
+      }
+
+      recordOutcome(cwd, {
+        taskId,
+        title: task.title,
+        workflow: "direct",
+        completedAt: new Date().toISOString(),
+        executionStartedAt: task.executionStartedAt,
+        durationMs: task.executionStartedAt
+          ? Date.now() - new Date(task.executionStartedAt).getTime()
+          : undefined,
+        reviewerVerdict:
+          verdict === "REQUEST_CHANGES" ? "REQUEST_CHANGES" : "BLOCK",
+        retryCount: task.history.filter(
+          (h) => h.from === "ready" && h.to === "executing",
+        ).length,
+        filesChanged: 0,
+        qualityGates: {},
+      });
+
+      notify(`${taskId} sent back to Ready: ${verdict}`, "error");
+    } else {
+      // Error — cleanup worktree, leave task in executing for user to decide
+      if (wtCwd) worktree.cleanup(taskId, cwd);
+      notify(`${taskId} execution error. Check /board to recover.`, "error");
+    }
+
+    // Close tmux pane after a delay
+    if (activePane?.active) {
+      setTimeout(() => {
+        activePane?.close();
+        activePane = null;
+      }, 5000);
+    }
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -253,7 +443,7 @@ export default function (pi: ExtensionAPI) {
         };
       }
 
-      // Clean up progress file
+      // Clean up progress file and tmux pane
       const pf = progressFilePath(ctx.cwd, params.taskId);
       if (fs.existsSync(pf))
         try {
@@ -261,6 +451,13 @@ export default function (pi: ExtensionAPI) {
         } catch {
           /* ignore */
         }
+      if (activePane?.active) {
+        activePane.writeLine(`\n✓ ${params.taskId} completed.`);
+        setTimeout(() => {
+          activePane?.close();
+          activePane = null;
+        }, 3000);
+      }
 
       // Record outcome
       const retryCount = task.history.filter(
@@ -304,19 +501,8 @@ export default function (pi: ExtensionAPI) {
         /* git not available or no commits */
       }
 
-      // If queue is running, try to pick next task
-      const nextId = q.pick();
-      let nextMsg = "";
-      if (nextId) {
-        const next = s.get(nextId);
-        if (next)
-          nextMsg = `\nQueue: next task dispatched — ${next.id}: ${next.title}`;
-      }
-
       return {
-        content: [
-          { type: "text", text: `Completed ${params.taskId}.${nextMsg}` },
-        ],
+        content: [{ type: "text", text: `Completed ${params.taskId}.` }],
       };
     },
   });
@@ -534,6 +720,55 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ═══════════════════════════════════════════════════════════════════
+  // tmux pane: stream subagent activity to a side pane
+  // ═══════════════════════════════════════════════════════════════════
+
+  pi.on("tool_execution_start", async (event) => {
+    if (activePane?.active && event.toolName === "subagent") {
+      const args = event.input as Record<string, any>;
+      if (args.agent) {
+        activePane.writeLine(
+          `\n▶ ${args.agent}: ${(args.task ?? "").slice(0, 80)}`,
+        );
+      } else if (args.chain) {
+        const steps = (args.chain as any[])
+          .map((s: any) => s.agent)
+          .join(" → ");
+        activePane.writeLine(`\n▶ chain: ${steps}`);
+      } else if (args.tasks) {
+        const agents = (args.tasks as any[])
+          .map((t: any) => t.agent)
+          .join(", ");
+        activePane.writeLine(`\n▶ parallel: ${agents}`);
+      }
+    }
+  });
+
+  pi.on("tool_execution_end", async (event) => {
+    if (activePane?.active && event.toolName === "subagent") {
+      const text = event.result?.content?.[0];
+      if (text && text.type === "text") {
+        const preview = text.text.slice(0, 200).replace(/\n/g, " ");
+        activePane.writeLine(
+          `  ✓ done: ${preview}${text.text.length > 200 ? "..." : ""}`,
+        );
+      }
+    }
+  });
+
+  pi.on("tool_execution_start", async (event) => {
+    if (activePane?.active && event.toolName !== "subagent") {
+      activePane.writeLine(`  → ${event.toolName}`);
+    }
+  });
+
+  pi.on("agent_end", async () => {
+    if (activePane?.active) {
+      activePane.writeLine("\n--- agent turn ended ---");
+    }
+  });
+
+  // ═══════════════════════════════════════════════════════════════════
   // Slash Commands
   // ═══════════════════════════════════════════════════════════════════
 
@@ -624,7 +859,9 @@ export default function (pi: ExtensionAPI) {
             }
           }
 
-          pi.sendUserMessage(buildExecPrompt(task.id, ctx.cwd));
+          executeTaskDirectly(task.id, ctx.cwd, (msg, level) =>
+            ctx.ui.notify(msg, level),
+          );
           break;
         }
 
@@ -784,7 +1021,9 @@ export default function (pi: ExtensionAPI) {
           }
         }
 
-        pi.sendUserMessage(buildExecPrompt(task.id, ctx.cwd));
+        executeTaskDirectly(task.id, ctx.cwd, (msg, level) =>
+          ctx.ui.notify(msg, level),
+        );
         return;
       }
 
@@ -810,8 +1049,9 @@ export default function (pi: ExtensionAPI) {
           const task = s.get(taskId);
           if (task) {
             s.update(taskId, { executionStartedAt: new Date().toISOString() });
-            ctx.ui.notify(`Dispatching ${task.id}: ${task.title}`, "info");
-            pi.sendUserMessage(buildExecPrompt(task.id, ctx.cwd));
+            executeTaskDirectly(taskId, ctx.cwd, (msg, level) =>
+              ctx.ui.notify(msg, level),
+            );
           }
         }
         return;
@@ -1023,5 +1263,176 @@ export default function (pi: ExtensionAPI) {
       }
       ctx.ui.notify(lines.join("\n"), "info");
     },
+  });
+
+  // ── /context — Token usage visualization ───────────────────────────
+
+  pi.registerCommand("context", {
+    description: "Visualize context window token usage",
+    handler: async (_args: string, ctx: ExtensionCommandContext) => {
+      // Estimate token usage from current state
+      const s = getStore(ctx);
+      const tasks = s.list();
+      const executing = tasks.filter((t) => t.phase === "executing");
+
+      // Rough estimates based on typical pi session components
+      const systemPromptChars = 3000; // base system prompt + our orchestrator injection
+      const toolDefsChars = 8000; // ~5 tools * ~1600 chars each
+      const messageHistoryChars = ctx.isIdle ? 0 : 20000; // rough estimate
+
+      // Default context window for common models
+      const contextWindow = 200000; // 200k for Sonnet/Opus
+
+      const breakdown = estimateBreakdown(
+        systemPromptChars,
+        toolDefsChars,
+        messageHistoryChars,
+        contextWindow,
+      );
+
+      await ctx.ui.custom(
+        (_tui, theme, _kb, done) =>
+          new ContextVizComponent(breakdown, theme, done),
+        { overlay: true },
+      );
+    },
+  });
+
+  // ── /projects — Cross-project registry ────────────────────────────
+
+  pi.registerCommand("projects", {
+    description: "Manage project registry: list, add, remove",
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
+      const parts = args.trim().split(/\s+/);
+      const sub = parts[0] || "list";
+
+      if (sub === "add") {
+        const projectPath = parts[1] || ctx.cwd;
+        const entry = registry.register(projectPath);
+        ctx.ui.notify(`Registered: ${entry.name} (${entry.path})`, "info");
+        return;
+      }
+
+      if (sub === "remove") {
+        const projectPath = parts[1];
+        if (!projectPath) {
+          ctx.ui.notify("Usage: /projects remove <path>", "error");
+          return;
+        }
+        registry.unregister(projectPath);
+        ctx.ui.notify(`Removed: ${projectPath}`, "info");
+        return;
+      }
+
+      // Default: list
+      registry.sync();
+      const projects = registry.list();
+
+      if (projects.length === 0) {
+        ctx.ui.notify(
+          "No projects registered. Use /projects add <path> or create a task in any project.",
+          "info",
+        );
+        return;
+      }
+
+      const lines = [`**Projects** (${projects.length})`, ""];
+      for (const p of projects) {
+        const active = p.counts.backlog + p.counts.ready + p.counts.executing;
+        const done = p.counts.complete;
+        const status = p.counts.executing > 0 ? " [executing]" : "";
+        lines.push(
+          `  **${p.name}**${status} — ${active} active, ${done} done (${p.total} total)`,
+        );
+        lines.push(`    ${p.path}`);
+      }
+      ctx.ui.notify(lines.join("\n"), "info");
+    },
+  });
+
+  // ── /board --all — Unified cross-project board ────────────────────
+
+  pi.registerCommand("board-all", {
+    description: "Unified kanban board across all registered projects",
+    handler: async (_args: string, ctx: ExtensionCommandContext) => {
+      registry.sync();
+      const allTasks = registry.allTasks();
+
+      if (allTasks.length === 0) {
+        ctx.ui.notify("No tasks across any registered project.", "info");
+        return;
+      }
+
+      // Display as grouped list (full kanban for cross-project is complex — start with list view)
+      const lines = [
+        `**All Tasks** (${allTasks.length} across ${registry.list().length} projects)`,
+        "",
+      ];
+
+      for (const phase of PHASES) {
+        const phaseTasks = allTasks.filter((t) => t.phase === phase);
+        if (phaseTasks.length === 0) continue;
+        lines.push(`### ${PHASE_LABELS[phase]} (${phaseTasks.length})`);
+        for (const t of phaseTasks) {
+          const criteria = t.acceptanceCriteria.length;
+          const plan = t.plan ? " [planned]" : "";
+          lines.push(
+            `  [${t.project}] ${t.id}: ${t.title} (${criteria} criteria${plan})`,
+          );
+        }
+        lines.push("");
+      }
+
+      ctx.ui.notify(lines.join("\n"), "info");
+    },
+  });
+
+  // ── /pr — GitHub PR creation ───────────────────────────────────────
+
+  pi.registerCommand("pr", {
+    description: "Create a GitHub PR from a completed task",
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
+      const s = getStore(ctx);
+      const taskId = args.trim().toUpperCase();
+
+      if (!taskId) {
+        // Find most recently completed task
+        const tasks = s.list();
+        const completed = tasks
+          .filter((t) => t.phase === "complete")
+          .sort((a, b) => b.updated.localeCompare(a.updated));
+
+        if (completed.length === 0) {
+          ctx.ui.notify("No completed tasks. Usage: /pr <TASK-ID>", "error");
+          return;
+        }
+
+        const task = completed[0];
+        const confirm = await ctx.ui.confirm(
+          "Create PR?",
+          `${task.id}: ${task.title}`,
+        );
+        if (!confirm) return;
+
+        const result = createPR(task, ctx.cwd);
+        ctx.ui.notify(result.message, result.created ? "info" : "error");
+        return;
+      }
+
+      const task = s.get(taskId);
+      if (!task) {
+        ctx.ui.notify(`Task ${taskId} not found`, "error");
+        return;
+      }
+
+      const result = createPR(task, ctx.cwd);
+      ctx.ui.notify(result.message, result.created ? "info" : "error");
+    },
+  });
+
+  // ── Auto-register project on first task creation ──────────────────
+
+  pi.on("session_start", async (_event, ctx) => {
+    registry.ensureRegistered(ctx.cwd);
   });
 }
