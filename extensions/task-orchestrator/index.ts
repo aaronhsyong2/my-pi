@@ -40,6 +40,9 @@ import { createProjectRegistry } from "./project-registry.js";
 import { createWorktreeManager } from "./worktree.js";
 import { ContextVizComponent, estimateBreakdown } from "./context-viz.js";
 import { createPR } from "./github-pr.js";
+import { ExecStatusComponent } from "./tui-exec-status.js";
+import { StatsDashboardComponent } from "./tui-stats.js";
+import { ProjectDashboardComponent } from "./tui-projects.js";
 
 export default function (pi: ExtensionAPI) {
   let store: ReturnType<typeof createTaskStore> | null = null;
@@ -1102,64 +1105,46 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  // ── /stats — Task outcome metrics ─────────────────────────────────
+  // ── /exec-status — Live execution progress ────────────────────────
 
-  pi.registerCommand("stats", {
-    description:
-      "Show task outcome metrics (success rate, duration, gate failures)",
+  pi.registerCommand("exec-status", {
+    description: "Show live execution progress for the current task",
     handler: async (_args: string, ctx: ExtensionCommandContext) => {
-      const stats = computeStats(ctx.cwd);
+      const s = getStore(ctx);
+      const executing = s.list().filter((t) => t.phase === "executing");
 
-      if (stats.totalTasks === 0) {
-        ctx.ui.notify(
-          "No completed tasks yet. Stats will appear after tasks are completed via task_complete.",
-          "info",
-        );
+      if (executing.length === 0) {
+        ctx.ui.notify("No task currently executing.", "info");
         return;
       }
 
-      const successRate =
-        stats.totalTasks > 0
-          ? Math.round((stats.approved / stats.totalTasks) * 100)
-          : 0;
-      const avgDuration =
-        stats.avgDurationMs > 0
-          ? `${Math.round(stats.avgDurationMs / 60000)}m`
-          : "n/a";
+      const task = executing[0];
+      const logFile = path.join(ctx.cwd, ".pi", "tasks", `${task.id}-live.log`);
 
-      const lines = [
-        `**Task Stats** (${stats.totalTasks} tasks)`,
-        "",
-        `| Metric | Value |`,
-        `|--------|-------|`,
-        `| Success rate | ${successRate}% (${stats.approved}/${stats.totalTasks}) |`,
-        `| Rejected | ${stats.rejected} |`,
-        `| Avg duration | ${avgDuration} |`,
-        `| Avg retries | ${stats.avgRetries} |`,
-      ];
+      await ctx.ui.custom(
+        (_tui, theme, _kb, done) =>
+          new ExecStatusComponent(
+            task,
+            fs.existsSync(logFile) ? logFile : null,
+            theme,
+            done,
+          ),
+        { overlay: true },
+      );
+    },
+  });
 
-      const gateEntries = Object.entries(stats.gateFailRates);
-      if (gateEntries.length > 0) {
-        lines.push("", "**Gate Failure Rates**");
-        for (const [gate, rate] of gateEntries) {
-          lines.push(`  ${gate}: ${rate}% fail`);
-        }
-      }
+  // ── /stats — Task outcome metrics ─────────────────────────────────
 
-      if (stats.recentOutcomes.length > 0) {
-        lines.push("", "**Recent Tasks**");
-        for (const o of stats.recentOutcomes) {
-          const verdict = o.reviewerVerdict === "APPROVE" ? "OK" : "FAIL";
-          const dur = o.durationMs
-            ? `${Math.round(o.durationMs / 60000)}m`
-            : "?";
-          lines.push(
-            `  ${o.taskId}: ${verdict} (${dur}, ${o.retryCount} retries)`,
-          );
-        }
-      }
-
-      ctx.ui.notify(lines.join("\n"), "info");
+  pi.registerCommand("stats", {
+    description: "Show task outcome dashboard",
+    handler: async (_args: string, ctx: ExtensionCommandContext) => {
+      const stats = computeStats(ctx.cwd);
+      await ctx.ui.custom(
+        (_tui, theme, _kb, done) =>
+          new StatsDashboardComponent(stats, theme, done),
+        { overlay: true },
+      );
     },
   });
 
@@ -1301,7 +1286,7 @@ export default function (pi: ExtensionAPI) {
   // ── /projects — Cross-project registry ────────────────────────────
 
   pi.registerCommand("projects", {
-    description: "Manage project registry: list, add, remove",
+    description: "Project dashboard: list, add, remove",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       const parts = args.trim().split(/\s+/);
       const sub = parts[0] || "list";
@@ -1324,29 +1309,19 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      // Default: list
+      // Default: visual dashboard
       registry.sync();
       const projects = registry.list();
 
-      if (projects.length === 0) {
-        ctx.ui.notify(
-          "No projects registered. Use /projects add <path> or create a task in any project.",
-          "info",
-        );
-        return;
-      }
+      const action = await ctx.ui.custom(
+        (_tui, theme, _kb, done) =>
+          new ProjectDashboardComponent(projects, theme, done),
+        { overlay: true },
+      );
 
-      const lines = [`**Projects** (${projects.length})`, ""];
-      for (const p of projects) {
-        const active = p.counts.backlog + p.counts.ready + p.counts.executing;
-        const done = p.counts.complete;
-        const status = p.counts.executing > 0 ? " [executing]" : "";
-        lines.push(
-          `  **${p.name}**${status} — ${active} active, ${done} done (${p.total} total)`,
-        );
-        lines.push(`    ${p.path}`);
+      if (action?.type === "select" && action.projectPath) {
+        ctx.ui.notify(`Selected: ${action.projectPath}`, "info");
       }
-      ctx.ui.notify(lines.join("\n"), "info");
     },
   });
 
