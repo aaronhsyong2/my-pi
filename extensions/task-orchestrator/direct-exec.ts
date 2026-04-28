@@ -103,10 +103,11 @@ export async function runAgent(
     model: null as string | null,
   };
 
-  // Track in pool for TUI
+  // Track this agent in the pool for /worker-status TUI
   if (pool && trackingId) {
     pool.track(trackingId, agent.name, task.slice(0, 100));
   }
+  const updatePool = pool && trackingId;
 
   try {
     if (agent.systemPrompt.trim()) {
@@ -165,7 +166,7 @@ export async function runAgent(
             }
 
             // Update pool tracking with live usage
-            if (pool && trackingId) {
+            if (updatePool) {
               pool.setUsage(
                 trackingId,
                 {
@@ -226,11 +227,6 @@ export async function runAgent(
       }
     });
 
-    // Mark complete in pool
-    if (pool && trackingId) {
-      pool.setState(trackingId, "dead");
-    }
-
     return {
       agent: agent.name,
       exitCode: wasAborted ? 1 : exitCode,
@@ -254,7 +250,6 @@ export async function runAgent(
       } catch {
         /* ignore */
       }
-    // Clean up tracking
     if (pool && trackingId) {
       pool.complete(trackingId);
     }
@@ -301,6 +296,11 @@ export async function runTaskChain(
     };
   }
 
+  // Unique tracking IDs include project name to avoid cross-project collisions
+  const project = path.basename(cwd);
+  const workerTrackId = `${project}/${taskId}-worker`;
+  const reviewerTrackId = `${project}/${taskId}-reviewer`;
+
   // Step 1: Worker
   if (pane?.active) {
     pane.writeLine(`\n▶ worker: implementing...`);
@@ -312,7 +312,7 @@ export async function runTaskChain(
     execCwd,
     pane,
     pool,
-    `${taskId}-worker`,
+    workerTrackId,
     signal,
   );
 
@@ -341,7 +341,7 @@ export async function runTaskChain(
     execCwd,
     pane,
     pool,
-    `${taskId}-reviewer`,
+    reviewerTrackId,
     signal,
   );
 

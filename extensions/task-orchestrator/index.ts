@@ -55,28 +55,39 @@ import { PickerComponent } from "./tui-picker.js";
 import { handleBoardActionAsync, type BoardContext } from "./board-actions.js";
 
 export default function (pi: ExtensionAPI) {
-  let activePane: TmuxPane | null = null;
-  let activeAbort: AbortController | null = null;
-  let activeExecution: {
-    taskId: string;
-    projectCwd: string;
-    promise: Promise<void>;
-  } | null = null;
+  const activeExecutions = new Map<
+    string,
+    {
+      taskId: string;
+      projectCwd: string;
+      abort: AbortController;
+      pane: TmuxPane | null;
+      promise: Promise<void>;
+    }
+  >();
   const registry = createProjectRegistry();
   const worktree = createWorktreeManager();
   const pool = new AgentPool();
 
-  /** Cancel the active execution (abort process, close pane, clear state). */
-  function cancelActiveExecution(): void {
-    if (activeAbort) {
-      activeAbort.abort();
-      activeAbort = null;
+  function execKey(cwd: string, taskId: string): string {
+    return `${cwd}::${taskId}`;
+  }
+
+  /** Cancel a specific execution by key, or all if no key given. */
+  function cancelExecution(key?: string): void {
+    if (key) {
+      const exec = activeExecutions.get(key);
+      if (!exec) return;
+      exec.abort.abort();
+      if (exec.pane?.active) exec.pane.close();
+      activeExecutions.delete(key);
+    } else {
+      for (const [k, exec] of activeExecutions) {
+        exec.abort.abort();
+        if (exec.pane?.active) exec.pane.close();
+        activeExecutions.delete(k);
+      }
     }
-    if (activePane?.active) {
-      activePane.close();
-      activePane = null;
-    }
-    activeExecution = null;
   }
 
   /** Scan for git repos under home (up to 4 levels deep). */
@@ -248,12 +259,12 @@ export default function (pi: ExtensionAPI) {
       safe(`Worktree failed (running in main dir): ${err.message}`, "error");
     }
 
-    // Open tmux pane
-    if (activePane?.active) activePane.close();
-    activePane = openTaskPane(cwd, taskId, task.title);
-
-    // Set up abort controller for cancellation
-    activeAbort = new AbortController();
+    // Each execution gets its own pane and abort controller
+    const key = execKey(cwd, taskId);
+    const entry = activeExecutions.get(key);
+    const pane = openTaskPane(cwd, taskId, task.title);
+    const abort = entry?.abort ?? new AbortController();
+    if (entry) entry.pane = pane;
 
     safe(`Executing ${taskId}: ${task.title}`, "info");
 
@@ -262,12 +273,10 @@ export default function (pi: ExtensionAPI) {
       taskId,
       taskPrompt,
       cwd,
-      activePane,
-      activeAbort.signal,
+      pane,
+      abort.signal,
       wtCwd,
     );
-
-    activeAbort = null;
 
     if (verdict === "APPROVE") {
       // Squash-merge worktree back to main branch
@@ -424,10 +433,9 @@ export default function (pi: ExtensionAPI) {
     }
 
     // Close tmux pane after a delay
-    if (activePane?.active) {
+    if (pane?.active) {
       setTimeout(() => {
-        activePane?.close();
-        activePane = null;
+        pane?.close();
       }, 5000);
     }
   }
@@ -441,13 +449,13 @@ export default function (pi: ExtensionAPI) {
     cwd: string,
     notify: (msg: string, level: "info" | "error") => void,
   ): boolean {
-    if (activeExecution) {
-      notify(
-        `Already executing ${activeExecution.taskId}. Use /cancel or board 'x' first.`,
-        "error",
-      );
+    const key = execKey(cwd, taskId);
+    if (activeExecutions.has(key)) {
+      notify(`${taskId} is already executing in this project.`, "error");
       return false;
     }
+
+    const abort = new AbortController();
 
     const promise = executeTaskDirectly(taskId, cwd, notify)
       .catch((err) => {
@@ -459,7 +467,6 @@ export default function (pi: ExtensionAPI) {
           verdict: "ERROR",
           error: err?.message ?? String(err),
         });
-        // Attempt to move task back to ready
         try {
           const s = createTaskStore(cwd);
           const task = s.get(taskId);
@@ -471,10 +478,16 @@ export default function (pi: ExtensionAPI) {
         }
       })
       .finally(() => {
-        activeExecution = null;
+        activeExecutions.delete(key);
       });
 
-    activeExecution = { taskId, projectCwd: cwd, promise };
+    activeExecutions.set(key, {
+      taskId,
+      projectCwd: cwd,
+      abort,
+      pane: null,
+      promise,
+    });
     return true;
   }
 
@@ -623,12 +636,13 @@ export default function (pi: ExtensionAPI) {
         } catch {
           /* ignore */
         }
-      if (activePane?.active) {
-        activePane.writeLine(`\n✓ ${params.taskId} completed.`);
-        setTimeout(() => {
-          activePane?.close();
-          activePane = null;
-        }, 3000);
+      // Close tmux pane for this task's execution
+      const execKey_ = execKey(ctx.cwd, params.taskId);
+      const execEntry = activeExecutions.get(execKey_);
+      if (execEntry?.pane?.active) {
+        execEntry.pane.writeLine(`\n✓ ${params.taskId} completed.`);
+        const p = execEntry.pane;
+        setTimeout(() => p.close(), 3000);
       }
 
       // Record outcome
@@ -895,49 +909,50 @@ export default function (pi: ExtensionAPI) {
   // tmux pane: stream subagent activity to a side pane
   // ═══════════════════════════════════════════════════════════════════
 
+  /** Write to all active tmux panes. */
+  function writeAllPanes(text: string): void {
+    for (const exec of activeExecutions.values()) {
+      if (exec.pane?.active) exec.pane.writeLine(text);
+    }
+  }
+
   pi.on("tool_execution_start", async (event) => {
-    if (activePane?.active && event.toolName === "subagent") {
+    if (activeExecutions.size === 0) return;
+    if (event.toolName === "subagent") {
       const args = event.input as Record<string, any>;
       if (args.agent) {
-        activePane.writeLine(
-          `\n▶ ${args.agent}: ${(args.task ?? "").slice(0, 80)}`,
-        );
+        writeAllPanes(`\n▶ ${args.agent}: ${(args.task ?? "").slice(0, 80)}`);
       } else if (args.chain) {
         const steps = (args.chain as any[])
           .map((s: any) => s.agent)
           .join(" → ");
-        activePane.writeLine(`\n▶ chain: ${steps}`);
+        writeAllPanes(`\n▶ chain: ${steps}`);
       } else if (args.tasks) {
         const agents = (args.tasks as any[])
           .map((t: any) => t.agent)
           .join(", ");
-        activePane.writeLine(`\n▶ parallel: ${agents}`);
+        writeAllPanes(`\n▶ parallel: ${agents}`);
       }
+    } else {
+      writeAllPanes(`  → ${event.toolName}`);
     }
   });
 
   pi.on("tool_execution_end", async (event) => {
-    if (activePane?.active && event.toolName === "subagent") {
+    if (activeExecutions.size === 0) return;
+    if (event.toolName === "subagent") {
       const text = event.result?.content?.[0];
       if (text && text.type === "text") {
         const preview = text.text.slice(0, 200).replace(/\n/g, " ");
-        activePane.writeLine(
+        writeAllPanes(
           `  ✓ done: ${preview}${text.text.length > 200 ? "..." : ""}`,
         );
       }
     }
   });
 
-  pi.on("tool_execution_start", async (event) => {
-    if (activePane?.active && event.toolName !== "subagent") {
-      activePane.writeLine(`  → ${event.toolName}`);
-    }
-  });
-
   pi.on("agent_end", async () => {
-    if (activePane?.active) {
-      activePane.writeLine("\n--- agent turn ended ---");
-    }
+    writeAllPanes("\n--- agent turn ended ---");
   });
 
   // ═══════════════════════════════════════════════════════════════════
@@ -989,7 +1004,7 @@ export default function (pi: ExtensionAPI) {
         input: (prompt) => ctx.ui.input(prompt),
         pi,
         launchExecution,
-        cancelExecution: cancelActiveExecution,
+        cancelExecution: () => cancelExecution(),
       };
 
       while (true) {
@@ -1226,33 +1241,74 @@ export default function (pi: ExtensionAPI) {
   // ── /cancel & /worker-status — Execution control ──────────────────
 
   pi.registerCommand("cancel", {
-    description: "Cancel the currently executing agent",
+    description:
+      "Cancel executing agent(s). Usage: /cancel [TASK-ID] or /cancel all",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
-      if (!activeExecution) {
-        ctx.ui.notify("No task currently executing.", "info");
+      if (activeExecutions.size === 0) {
+        ctx.ui.notify("No tasks currently executing.", "info");
         return;
       }
 
-      const taskId = args.trim().toUpperCase() || activeExecution.taskId;
-      const execCwd = activeExecution.projectCwd;
-      const execStore = createTaskStore(execCwd);
-      const task = execStore.get(taskId);
+      const arg = args.trim().toUpperCase();
 
-      if (!task || task.phase !== "executing") {
-        ctx.ui.notify(`Task ${taskId} is not executing.`, "error");
+      if (arg === "ALL") {
+        const count = activeExecutions.size;
+        for (const [, exec] of activeExecutions) {
+          try {
+            const s = createTaskStore(exec.projectCwd);
+            const t = s.get(exec.taskId);
+            if (t?.phase === "executing")
+              s.move(exec.taskId, "ready", "cancelled by user");
+          } catch {
+            /* best effort */
+          }
+        }
+        cancelExecution();
+        ctx.ui.notify(`Cancelled ${count} executing task(s).`, "info");
         return;
       }
 
-      cancelActiveExecution();
+      // Find by task ID or cancel the only one if just one running
+      let key: string | undefined;
+      if (arg) {
+        for (const [k, exec] of activeExecutions) {
+          if (exec.taskId === arg) {
+            key = k;
+            break;
+          }
+        }
+        if (!key) {
+          ctx.ui.notify(`${arg} is not currently executing.`, "error");
+          return;
+        }
+      } else if (activeExecutions.size === 1) {
+        key = activeExecutions.keys().next().value;
+      } else {
+        const running = [...activeExecutions.values()]
+          .map((e) => e.taskId)
+          .join(", ");
+        ctx.ui.notify(
+          `Multiple tasks running (${running}). Specify task ID or use /cancel all.`,
+          "error",
+        );
+        return;
+      }
+
+      const exec = activeExecutions.get(key!);
+      if (!exec) return;
+
+      cancelExecution(key);
 
       try {
-        execStore.move(task.id, "ready", "cancelled by user");
-      } catch (err: any) {
-        ctx.ui.notify(err.message, "error");
-        return;
+        const s = createTaskStore(exec.projectCwd);
+        const t = s.get(exec.taskId);
+        if (t?.phase === "executing")
+          s.move(exec.taskId, "ready", "cancelled by user");
+      } catch {
+        /* best effort */
       }
 
-      ctx.ui.notify(`Cancelled ${task.id}: ${task.title}`, "info");
+      ctx.ui.notify(`Cancelled ${exec.taskId}`, "info");
     },
   });
 
@@ -1547,7 +1603,7 @@ export default function (pi: ExtensionAPI) {
           input: (prompt) => ctx.ui.input(prompt),
           pi,
           launchExecution,
-          cancelExecution: cancelActiveExecution,
+          cancelExecution: () => cancelExecution(),
         };
 
         while (true) {
@@ -1637,7 +1693,7 @@ export default function (pi: ExtensionAPI) {
   // ── Cleanup on session shutdown ──────────────────────────────────
 
   pi.on("session_shutdown", async () => {
-    cancelActiveExecution();
+    cancelExecution();
     await pool.dispose();
   });
 }

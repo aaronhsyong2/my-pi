@@ -50,7 +50,7 @@ Specialized agent definitions that run as isolated pi processes.
 - 5-phase pipeline: backlog → ready → executing → complete → archived
 - State machine with transition guards (need criteria to move to ready)
 - JSON file-backed task store in `.pi/tasks/`
-- FIFO queue with WIP=1 and auto-dispatch on completion
+- FIFO queue with parallel execution across projects and auto-dispatch on completion
 - Task breakdown into subtasks with auto-archive of parent
 - **Stateless store pattern** — no singleton state; every operation creates a fresh store scoped to the correct project cwd
 
@@ -168,7 +168,6 @@ Cross-project:
 ## Not Yet Implemented
 
 ### High Priority
-- **Parallel execution (WIP > 1)** — Queue limited to 1 concurrent task
 - **Real token counts** — `/context` uses estimates, not actual pi state values
 - **End-to-end testing** — Full flow hasn't been tested as a complete workflow
 
