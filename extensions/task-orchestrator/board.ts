@@ -30,6 +30,7 @@ export class KanbanBoard implements Focusable {
   private moveTargets: Phase[] = [];
   private moveIndex = 0;
   private detailScroll = 0;
+  private maxRenderedHeight = 0;
 
   private columns: { phase: Phase; tasks: Task[] }[];
 
@@ -155,9 +156,19 @@ export class KanbanBoard implements Focusable {
   }
 
   render(width: number): string[] {
-    if (this.mode === "detail") return this.renderDetail(width);
-    if (this.mode === "move") return this.renderWithMoveOverlay(width);
-    return this.renderBoard(width);
+    let lines: string[];
+    if (this.mode === "detail") lines = this.renderDetail(width);
+    else if (this.mode === "move") lines = this.renderWithMoveOverlay(width);
+    else lines = this.renderBoard(width);
+
+    // Pad to max height to prevent ghost lines when switching modes
+    if (lines.length > this.maxRenderedHeight) {
+      this.maxRenderedHeight = lines.length;
+    }
+    while (lines.length < this.maxRenderedHeight) {
+      lines.push("");
+    }
+    return lines;
   }
 
   private renderBoard(width: number): string[] {

@@ -64,7 +64,7 @@ export default function (pi: ExtensionAPI) {
   } | null = null;
   const registry = createProjectRegistry();
   const worktree = createWorktreeManager();
-  const pool = new AgentPool({ maxPoolSize: 8, timeoutMs: 600_000 });
+  const pool = new AgentPool();
 
   /** Cancel the active execution (abort process, close pane, clear state). */
   function cancelActiveExecution(): void {
@@ -411,12 +411,15 @@ export default function (pi: ExtensionAPI) {
     } else {
       // Error — cleanup worktree, leave task in executing for user to decide
       if (wtCwd) worktree.cleanup(taskId, cwd);
-      safe(`${taskId} execution error. Check /board to recover.`, "error");
+      // Show last 300 chars of reviewer output to capture the verdict section
+      const reviewerTail = reviewerResult.output.slice(-300).trim();
+      const errorDetail = `Verdict not found in reviewer output (exit ${reviewerResult.exitCode}). Tail: ${reviewerTail}`;
+      safe(`${taskId} execution error: ${errorDetail}`, "error");
       writeExecResult(cwd, {
         taskId,
         title: task.title,
         verdict: "ERROR",
-        error: "Agent chain failed",
+        error: errorDetail,
       });
     }
 
@@ -992,7 +995,10 @@ export default function (pi: ExtensionAPI) {
       while (true) {
         const tasks = s.list();
         const action = await ctx.ui.custom(
-          (_tui, theme, _kb, done) => new KanbanBoard(tasks, theme, done),
+          (tui, theme, _kb, done) => {
+            tui.setClearOnShrink(true);
+            return new KanbanBoard(tasks, theme, done);
+          },
           { overlay: true },
         );
 
@@ -1264,8 +1270,10 @@ export default function (pi: ExtensionAPI) {
       }
 
       await ctx.ui.custom(
-        (_tui, theme, _kb, done) =>
-          new WorkerStatusComponent(pool, taskTitle, theme, done),
+        (tui, theme, _kb, done) => {
+          tui.setClearOnShrink(true);
+          return new WorkerStatusComponent(tui, pool, taskTitle, theme, done);
+        },
         { overlay: true },
       );
     },
@@ -1278,8 +1286,10 @@ export default function (pi: ExtensionAPI) {
     handler: async (_args: string, ctx: ExtensionCommandContext) => {
       const stats = computeStats(ctx.cwd);
       await ctx.ui.custom(
-        (_tui, theme, _kb, done) =>
-          new StatsDashboardComponent(stats, theme, done),
+        (tui, theme, _kb, done) => {
+          tui.setClearOnShrink(true);
+          return new StatsDashboardComponent(stats, theme, done);
+        },
         { overlay: true },
       );
     },
@@ -1413,8 +1423,10 @@ export default function (pi: ExtensionAPI) {
       );
 
       await ctx.ui.custom(
-        (_tui, theme, _kb, done) =>
-          new ContextVizComponent(breakdown, theme, done),
+        (tui, theme, _kb, done) => {
+          tui.setClearOnShrink(true);
+          return new ContextVizComponent(breakdown, theme, done);
+        },
         { overlay: true },
       );
     },
@@ -1461,8 +1473,10 @@ export default function (pi: ExtensionAPI) {
           const projects = registry.list();
 
           const action = await ctx.ui.custom(
-            (_tui, theme, _kb, done) =>
-              new ProjectDashboardComponent(projects, theme, done),
+            (tui, theme, _kb, done) => {
+              tui.setClearOnShrink(true);
+              return new ProjectDashboardComponent(projects, theme, done);
+            },
             { overlay: true },
           );
 
@@ -1476,8 +1490,10 @@ export default function (pi: ExtensionAPI) {
             }
 
             const pick = await ctx.ui.custom(
-              (_tui, theme, _kb, done) =>
-                new PickerComponent(repos, "Add Project", theme, done),
+              (tui, theme, _kb, done) => {
+                tui.setClearOnShrink(true);
+                return new PickerComponent(repos, "Add Project", theme, done);
+              },
               { overlay: true },
             );
 
@@ -1537,8 +1553,10 @@ export default function (pi: ExtensionAPI) {
         while (true) {
           const freshTasks = projectStore.list();
           const boardAction = await ctx.ui.custom(
-            (_tui, theme, _kb, done) =>
-              new KanbanBoard(freshTasks, theme, done),
+            (tui, theme, _kb, done) => {
+              tui.setClearOnShrink(true);
+              return new KanbanBoard(freshTasks, theme, done);
+            },
             { overlay: true },
           );
 
