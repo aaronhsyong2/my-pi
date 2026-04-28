@@ -5,156 +5,165 @@
  */
 
 import type { Focusable, Theme } from "@mariozechner/pi-tui";
-import { matchesKey, visibleWidth } from "@mariozechner/pi-tui";
+import { matchesKey } from "@mariozechner/pi-tui";
 import type { Phase } from "./types.js";
 import { PHASE_LABELS } from "./types.js";
+import { BoxFrame } from "./tui-frame.js";
 
 interface ProjectSummary {
-	readonly path: string;
-	readonly name: string;
-	readonly counts: Record<Phase, number>;
-	readonly total: number;
+  readonly path: string;
+  readonly name: string;
+  readonly counts: Record<Phase, number>;
+  readonly total: number;
 }
 
 export interface ProjectAction {
-	readonly type: "select" | "quit";
-	readonly projectPath?: string;
+  readonly type: "select" | "quit" | "add" | "remove";
+  readonly projectPath?: string;
 }
 
 export class ProjectDashboardComponent implements Focusable {
-	focused = false;
-	private selected = 0;
+  focused = false;
+  private selected = 0;
 
-	constructor(
-		private projects: readonly ProjectSummary[],
-		private theme: Theme,
-		private done: (result: ProjectAction) => void,
-	) {}
+  constructor(
+    private projects: readonly ProjectSummary[],
+    private theme: Theme,
+    private done: (result: ProjectAction) => void,
+  ) {}
 
-	handleInput(data: string): void {
-		if (matchesKey(data, "escape") || data === "q") {
-			this.done({ type: "quit" });
-			return;
-		}
+  handleInput(data: string): void {
+    if (matchesKey(data, "escape") || data === "q") {
+      this.done({ type: "quit" });
+      return;
+    }
 
-		if (data === "j" || matchesKey(data, "down")) {
-			this.selected = Math.min(this.projects.length - 1, this.selected + 1);
-		} else if (data === "k" || matchesKey(data, "up")) {
-			this.selected = Math.max(0, this.selected - 1);
-		} else if (matchesKey(data, "return")) {
-			const p = this.projects[this.selected];
-			if (p) this.done({ type: "select", projectPath: p.path });
-		}
-	}
+    if (data === "j" || matchesKey(data, "down")) {
+      this.selected = Math.min(this.projects.length - 1, this.selected + 1);
+    } else if (data === "k" || matchesKey(data, "up")) {
+      this.selected = Math.max(0, this.selected - 1);
+    } else if (matchesKey(data, "return")) {
+      const p = this.projects[this.selected];
+      if (p) this.done({ type: "select", projectPath: p.path });
+    } else if (data === "a") {
+      this.done({ type: "add" });
+    } else if (data === "d" || data === "x") {
+      const p = this.projects[this.selected];
+      if (p) this.done({ type: "remove", projectPath: p.path });
+    }
+  }
 
-	render(width: number): string[] {
-		const th = this.theme;
-		const boxWidth = Math.min(width - 2, 70);
-		const inner = boxWidth - 4;
-		const lines: string[] = [];
+  render(width: number): string[] {
+    const th = this.theme;
+    const f = new BoxFrame(Math.min(width - 2, 70), th);
+    const lines: string[] = [];
 
-		const row = (content: string, plain: string): string =>
-			th.fg("border", "\u2502") + " " + this.pad(content, plain, inner) + " " + th.fg("border", "\u2502");
+    lines.push(f.topBorder());
 
-		const emptyRow = (): string => row("", "");
+    const titlePlain = `Projects (${this.projects.length})`;
+    lines.push(f.row(th.fg("accent", th.bold(titlePlain)), titlePlain));
 
-		// Top
-		lines.push(th.fg("border", "\u256d" + "\u2500".repeat(boxWidth - 2) + "\u256e"));
+    if (this.projects.length === 0) {
+      lines.push(f.emptyRow());
+      lines.push(
+        f.row(
+          th.fg("dim", "No projects registered. Use /projects add <path>"),
+          "No projects registered. Use /projects add <path>",
+        ),
+      );
+      lines.push(f.emptyRow());
+      lines.push(
+        ...f.hintBar([
+          { key: "a", label: "add" },
+          { key: "q/Esc", label: "close" },
+        ]),
+      );
+      return lines;
+    }
 
-		const titlePlain = `Projects (${this.projects.length})`;
-		lines.push(row(th.fg("accent", th.bold(titlePlain)), titlePlain));
+    lines.push(f.emptyRow());
 
-		if (this.projects.length === 0) {
-			lines.push(emptyRow());
-			lines.push(row(
-				th.fg("dim", "No projects registered. Use /projects add <path>"),
-				"No projects registered. Use /projects add <path>",
-			));
-			lines.push(emptyRow());
-			lines.push(th.fg("border", "\u2570" + "\u2500".repeat(boxWidth - 2) + "\u256f"));
-			lines.push("");
-			lines.push(th.fg("muted", " q/Esc") + th.fg("dim", " close"));
-			return lines;
-		}
+    for (let i = 0; i < this.projects.length; i++) {
+      const p = this.projects[i];
+      const isSelected = i === this.selected;
+      const active = p.counts.backlog + p.counts.ready + p.counts.executing;
+      const done = p.counts.complete;
 
-		lines.push(emptyRow());
+      // Project name row
+      const prefix = isSelected ? "\u25b6 " : "  ";
+      const execBadge = p.counts.executing > 0 ? " [exec]" : "";
+      const namePlain = `${prefix}${p.name}${execBadge}  ${active} active  ${done} done`;
 
-		for (let i = 0; i < this.projects.length; i++) {
-			const p = this.projects[i];
-			const isSelected = i === this.selected;
-			const active = p.counts.backlog + p.counts.ready + p.counts.executing;
-			const done = p.counts.complete;
+      let nameStyled: string;
+      if (isSelected) {
+        nameStyled =
+          th.fg("accent", th.bold(`${prefix}${p.name}`)) +
+          (p.counts.executing > 0 ? th.fg("warning", " [exec]") : "") +
+          th.fg("dim", `  ${active} active  ${done} done`);
+      } else {
+        nameStyled =
+          th.fg("text", `${prefix}${p.name}`) +
+          (p.counts.executing > 0 ? th.fg("warning", " [exec]") : "") +
+          th.fg("dim", `  ${active} active  ${done} done`);
+      }
 
-			// Project name row
-			const prefix = isSelected ? "\u25b6 " : "  ";
-			const execBadge = p.counts.executing > 0 ? " [exec]" : "";
-			const namePlain = `${prefix}${p.name}${execBadge}  ${active} active  ${done} done`;
+      const paddedName = f.pad(nameStyled, namePlain);
+      lines.push(
+        th.fg("border", "\u2502") +
+          " " +
+          (isSelected ? `\x1b[7m${paddedName}\x1b[27m` : paddedName) +
+          " " +
+          th.fg("border", "\u2502"),
+      );
 
-			let nameStyled: string;
-			if (isSelected) {
-				nameStyled =
-					th.fg("accent", th.bold(`${prefix}${p.name}`)) +
-					(p.counts.executing > 0 ? th.fg("warning", " [exec]") : "") +
-					th.fg("dim", `  ${active} active  ${done} done`);
-			} else {
-				nameStyled =
-					th.fg("text", `${prefix}${p.name}`) +
-					(p.counts.executing > 0 ? th.fg("warning", " [exec]") : "") +
-					th.fg("dim", `  ${active} active  ${done} done`);
-			}
+      // Path row
+      const homePath = p.path.replace(process.env.HOME || "", "~");
+      const pathPlain = `    ${homePath}`;
+      lines.push(f.row(th.fg("dim", pathPlain), pathPlain));
 
-			const paddedName = this.pad(nameStyled, namePlain, inner);
-			lines.push(
-				th.fg("border", "\u2502") + " " +
-				(isSelected ? `\x1b[7m${paddedName}\x1b[27m` : paddedName) +
-				" " + th.fg("border", "\u2502"),
-			);
+      // Phase counts row
+      const phases: string[] = [];
+      const phasesPlain: string[] = [];
+      for (const phase of [
+        "backlog",
+        "ready",
+        "executing",
+        "complete",
+      ] as Phase[]) {
+        if (p.counts[phase] > 0) {
+          const label = PHASE_LABELS[phase].toLowerCase();
+          phases.push(
+            th.fg("muted", `${label}:`) + th.fg("text", `${p.counts[phase]}`),
+          );
+          phasesPlain.push(`${label}:${p.counts[phase]}`);
+        }
+      }
+      if (phases.length > 0) {
+        const countsPlain = `    [${phasesPlain.join("  ")}]`;
+        const countsStyled = `    [${phases.join("  ")}]`;
+        lines.push(f.row(countsStyled, countsPlain));
+      }
 
-			// Path row
-			const homePath = p.path.replace(process.env.HOME || "", "~");
-			const pathPlain = `    ${homePath}`;
-			lines.push(row(th.fg("dim", pathPlain), pathPlain));
+      // Spacer between projects
+      if (i < this.projects.length - 1) {
+        lines.push(f.emptyRow());
+      }
+    }
 
-			// Phase counts row
-			const phases: string[] = [];
-			const phasesPlain: string[] = [];
-			for (const phase of ["backlog", "ready", "executing", "complete"] as Phase[]) {
-				if (p.counts[phase] > 0) {
-					const label = PHASE_LABELS[phase].toLowerCase();
-					phases.push(th.fg("muted", `${label}:`) + th.fg("text", `${p.counts[phase]}`));
-					phasesPlain.push(`${label}:${p.counts[phase]}`);
-				}
-			}
-			if (phases.length > 0) {
-				const countsPlain = `    [${phasesPlain.join("  ")}]`;
-				const countsStyled = `    [${phases.join("  ")}]`;
-				lines.push(row(countsStyled, countsPlain));
-			}
+    lines.push(f.emptyRow());
+    lines.push(
+      ...f.hintBar([
+        { key: "jk", label: "nav" },
+        { key: "Enter", label: "board" },
+        { key: "a", label: "add" },
+        { key: "d", label: "remove" },
+        { key: "q/Esc", label: "close" },
+      ]),
+    );
 
-			// Spacer between projects
-			if (i < this.projects.length - 1) {
-				lines.push(emptyRow());
-			}
-		}
+    return lines;
+  }
 
-		// Bottom
-		lines.push(emptyRow());
-		lines.push(th.fg("border", "\u2570" + "\u2500".repeat(boxWidth - 2) + "\u256f"));
-		lines.push("");
-		lines.push(
-			th.fg("muted", " jk") + th.fg("dim", " nav  ") +
-			th.fg("muted", "Enter") + th.fg("dim", " open board  ") +
-			th.fg("muted", "q/Esc") + th.fg("dim", " close"),
-		);
-
-		return lines;
-	}
-
-	private pad(styled: string, plain: string, targetWidth: number): string {
-		const vis = visibleWidth(plain);
-		return styled + " ".repeat(Math.max(0, targetWidth - vis));
-	}
-
-	invalidate(): void {}
-	dispose(): void {}
+  invalidate(): void {}
+  dispose(): void {}
 }

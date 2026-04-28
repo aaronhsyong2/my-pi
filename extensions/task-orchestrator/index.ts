@@ -11,6 +11,7 @@
  */
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type {
   ExtensionAPI,
@@ -20,7 +21,13 @@ import { Type } from "typebox";
 import { createTaskStore } from "./task-store.js";
 import { createQueueManager } from "./queue-manager.js";
 import { KanbanBoard } from "./board.js";
-import { PHASE_LABELS, type Phase, PHASES, STUCK_TIMEOUT_MS } from "./types.js";
+import {
+  PHASE_LABELS,
+  type Phase,
+  PHASES,
+  STUCK_TIMEOUT_MS,
+  type Task,
+} from "./types.js";
 import { canTransition } from "./state-machine.js";
 import {
   type TaskOutcome,
@@ -43,22 +50,46 @@ import { createPR } from "./github-pr.js";
 import { ExecStatusComponent } from "./tui-exec-status.js";
 import { StatsDashboardComponent } from "./tui-stats.js";
 import { ProjectDashboardComponent } from "./tui-projects.js";
+import { PickerComponent } from "./tui-picker.js";
+import { handleBoardActionAsync, type BoardContext } from "./board-actions.js";
 
 export default function (pi: ExtensionAPI) {
-  let store: ReturnType<typeof createTaskStore> | null = null;
-  let queue: ReturnType<typeof createQueueManager> | null = null;
   let activePane: TmuxPane | null = null;
+  let activeAbort: AbortController | null = null;
+  let activeExecution: {
+    taskId: string;
+    projectCwd: string;
+    promise: Promise<void>;
+  } | null = null;
   const registry = createProjectRegistry();
   const worktree = createWorktreeManager();
 
-  function getStore(ctx: { cwd: string }) {
-    if (!store) store = createTaskStore(ctx.cwd);
-    return store;
+  /** Cancel the active execution (abort process, close pane, clear state). */
+  function cancelActiveExecution(): void {
+    if (activeAbort) {
+      activeAbort.abort();
+      activeAbort = null;
+    }
+    if (activePane?.active) {
+      activePane.close();
+      activePane = null;
+    }
+    activeExecution = null;
   }
 
-  function getQueue(ctx: { cwd: string }) {
-    if (!queue) queue = createQueueManager(getStore(ctx));
-    return queue;
+  /** Scan for git repos under home (up to 4 levels deep). */
+  function scanGitRepos(): string[] {
+    try {
+      const { execSync } = require("node:child_process");
+      const home = process.env.HOME ?? os.homedir();
+      const raw = execSync(
+        `find "${home}" -maxdepth 4 -name .git -type d 2>/dev/null | sed 's|/\\.git$||' | sort`,
+        { encoding: "utf-8", timeout: 10000 },
+      ).trim();
+      return raw ? raw.split("\n") : [];
+    } catch {
+      return [];
+    }
   }
 
   function progressFilePath(cwd: string, taskId: string): string {
@@ -76,10 +107,12 @@ export default function (pi: ExtensionAPI) {
   }
 
   /** Check for tasks stuck in executing longer than STUCK_TIMEOUT_MS */
-  function findStuckTasks(ctx: {
-    cwd: string;
-  }): Array<{ id: string; title: string; minutesElapsed: number }> {
-    const s = getStore(ctx);
+  function findStuckTasks(cwd: string): Array<{
+    id: string;
+    title: string;
+    minutesElapsed: number;
+  }> {
+    const s = createTaskStore(cwd);
     const now = Date.now();
     const stuck: Array<{ id: string; title: string; minutesElapsed: number }> =
       [];
@@ -100,8 +133,7 @@ export default function (pi: ExtensionAPI) {
 
   /** Build the task prompt (content + plan + criteria + progress) for the worker agent */
   function buildTaskPrompt(taskId: string, cwd: string): string {
-    const s = getStore({ cwd });
-    const task = s.get(taskId);
+    const task = createTaskStore(cwd).get(taskId);
     if (!task) return "";
 
     const planContext = task.plan
@@ -120,6 +152,67 @@ export default function (pi: ExtensionAPI) {
     return `${task.id}: ${task.title}\n${task.content}${planContext}${criteriaContext}${progressContext}`;
   }
 
+  /** Path to the completion result file for post-handler notifications. */
+  function lastExecResultPath(cwd: string): string {
+    return path.join(cwd, ".pi", "tasks", "last-exec-result.json");
+  }
+
+  /** Write execution result for pickup by /board or session_start. */
+  function writeExecResult(
+    cwd: string,
+    result: {
+      taskId: string;
+      title: string;
+      verdict: string;
+      cost?: number;
+      error?: string;
+    },
+  ): void {
+    try {
+      const dir = path.join(cwd, ".pi", "tasks");
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        lastExecResultPath(cwd),
+        JSON.stringify({ ...result, completedAt: new Date().toISOString() }),
+      );
+    } catch {
+      /* best effort */
+    }
+  }
+
+  /** Read and consume (delete) the last exec result, if any. */
+  function consumeExecResult(cwd: string): {
+    taskId: string;
+    title: string;
+    verdict: string;
+    cost?: number;
+    error?: string;
+    completedAt?: string;
+  } | null {
+    const p = lastExecResultPath(cwd);
+    if (!fs.existsSync(p)) return null;
+    try {
+      const data = JSON.parse(fs.readFileSync(p, "utf-8"));
+      fs.unlinkSync(p);
+      return data;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Wrap a notify callback so it never throws (safe for background use). */
+  function safeNotify(
+    notify: (msg: string, level: "info" | "error") => void,
+  ): (msg: string, level: "info" | "error") => void {
+    return (msg, level) => {
+      try {
+        notify(msg, level);
+      } catch {
+        /* command context may have expired — swallow */
+      }
+    };
+  }
+
   /**
    * Execute a task directly: spawn worker → reviewer processes, handle state transitions.
    * No main LLM involved — the extension orchestrates everything.
@@ -129,17 +222,18 @@ export default function (pi: ExtensionAPI) {
     cwd: string,
     notify: (msg: string, level: "info" | "error") => void,
   ): Promise<void> {
-    const s = getStore({ cwd });
-    const q = getQueue({ cwd });
+    const safe = safeNotify(notify);
+    const s = createTaskStore(cwd);
+    const q = createQueueManager(s);
     const task = s.get(taskId);
     if (!task) {
-      notify(`Task ${taskId} not found`, "error");
+      safe(`Task ${taskId} not found`, "error");
       return;
     }
 
     const taskPrompt = buildTaskPrompt(taskId, cwd);
     if (!taskPrompt) {
-      notify(`Could not build prompt for ${taskId}`, "error");
+      safe(`Could not build prompt for ${taskId}`, "error");
       return;
     }
 
@@ -147,34 +241,39 @@ export default function (pi: ExtensionAPI) {
     let wtCwd: string | undefined;
     try {
       wtCwd = worktree.create(taskId, cwd);
-      notify(`Worktree: ${wtCwd}`, "info");
+      safe(`Worktree: ${wtCwd}`, "info");
     } catch (err: any) {
-      notify(`Worktree failed (running in main dir): ${err.message}`, "error");
+      safe(`Worktree failed (running in main dir): ${err.message}`, "error");
     }
 
     // Open tmux pane
     if (activePane?.active) activePane.close();
     activePane = openTaskPane(cwd, taskId, task.title);
 
-    notify(`Executing ${taskId}: ${task.title}`, "info");
+    // Set up abort controller for cancellation
+    activeAbort = new AbortController();
+
+    safe(`Executing ${taskId}: ${task.title}`, "info");
 
     const { workerResult, reviewerResult, verdict } = await runTaskChain(
       taskPrompt,
       cwd,
       activePane,
-      undefined,
+      activeAbort.signal,
       wtCwd,
     );
+
+    activeAbort = null;
 
     if (verdict === "APPROVE") {
       // Squash-merge worktree back to main branch
       if (wtCwd) {
         const mergeResult = worktree.merge(taskId, cwd);
         if (mergeResult.merged) {
-          notify(`Merged: ${mergeResult.message}`, "info");
+          safe(`Merged: ${mergeResult.message}`, "info");
           worktree.cleanup(taskId, cwd);
         } else {
-          notify(
+          safe(
             `Merge issue: ${mergeResult.message}. Worktree preserved.`,
             "error",
           );
@@ -245,10 +344,16 @@ export default function (pi: ExtensionAPI) {
       }
 
       const totalCost = workerResult.cost + reviewerResult.cost;
-      notify(
+      safe(
         `${taskId} completed ($${totalCost.toFixed(4)}, ${workerResult.turns + reviewerResult.turns} turns)`,
         "info",
       );
+      writeExecResult(cwd, {
+        taskId,
+        title: task.title,
+        verdict: "APPROVE",
+        cost: totalCost,
+      });
 
       // Auto-dispatch next if queue is running
       const nextId = q.pick();
@@ -257,7 +362,7 @@ export default function (pi: ExtensionAPI) {
         if (next) {
           s.move(nextId, "executing", "queue auto-dispatch");
           s.update(nextId, { executionStartedAt: new Date().toISOString() });
-          notify(`Queue: dispatching ${next.id}: ${next.title}`, "info");
+          safe(`Queue: dispatching ${next.id}: ${next.title}`, "info");
           await executeTaskDirectly(nextId, cwd, notify);
           return;
         }
@@ -265,7 +370,7 @@ export default function (pi: ExtensionAPI) {
     } else if (verdict === "REQUEST_CHANGES" || verdict === "BLOCK") {
       // Keep worktree — WIP commits serve as checkpoint for rework
       if (wtCwd) {
-        notify(`Worktree preserved at ${wtCwd} for rework`, "info");
+        safe(`Worktree preserved at ${wtCwd} for rework`, "info");
       }
 
       try {
@@ -293,11 +398,22 @@ export default function (pi: ExtensionAPI) {
         qualityGates: {},
       });
 
-      notify(`${taskId} sent back to Ready: ${verdict}`, "error");
+      safe(`${taskId} sent back to Ready: ${verdict}`, "error");
+      writeExecResult(cwd, {
+        taskId,
+        title: task.title,
+        verdict,
+      });
     } else {
       // Error — cleanup worktree, leave task in executing for user to decide
       if (wtCwd) worktree.cleanup(taskId, cwd);
-      notify(`${taskId} execution error. Check /board to recover.`, "error");
+      safe(`${taskId} execution error. Check /board to recover.`, "error");
+      writeExecResult(cwd, {
+        taskId,
+        title: task.title,
+        verdict: "ERROR",
+        error: "Agent chain failed",
+      });
     }
 
     // Close tmux pane after a delay
@@ -307,6 +423,52 @@ export default function (pi: ExtensionAPI) {
         activePane = null;
       }, 5000);
     }
+  }
+
+  /**
+   * Launch task execution in the background with safety guards.
+   * Returns true if execution was launched, false if blocked.
+   */
+  function launchExecution(
+    taskId: string,
+    cwd: string,
+    notify: (msg: string, level: "info" | "error") => void,
+  ): boolean {
+    if (activeExecution) {
+      notify(
+        `Already executing ${activeExecution.taskId}. Use /cancel or board 'x' first.`,
+        "error",
+      );
+      return false;
+    }
+
+    const promise = executeTaskDirectly(taskId, cwd, notify)
+      .catch((err) => {
+        const safe = safeNotify(notify);
+        safe(`${taskId} execution failed: ${err?.message ?? err}`, "error");
+        writeExecResult(cwd, {
+          taskId,
+          title: taskId,
+          verdict: "ERROR",
+          error: err?.message ?? String(err),
+        });
+        // Attempt to move task back to ready
+        try {
+          const s = createTaskStore(cwd);
+          const task = s.get(taskId);
+          if (task?.phase === "executing") {
+            s.move(taskId, "ready", "execution error");
+          }
+        } catch {
+          /* best effort */
+        }
+      })
+      .finally(() => {
+        activeExecution = null;
+      });
+
+    activeExecution = { taskId, projectCwd: cwd, promise };
+    return true;
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -335,7 +497,7 @@ export default function (pi: ExtensionAPI) {
       }),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const s = getStore(ctx);
+      const s = createTaskStore(ctx.cwd);
       const task = s.get(params.taskId);
       if (!task) {
         return {
@@ -409,8 +571,8 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const s = getStore(ctx);
-      const q = getQueue(ctx);
+      const s = createTaskStore(ctx.cwd);
+      const q = createQueueManager(createTaskStore(ctx.cwd));
       const task = s.get(params.taskId);
       if (!task) {
         return {
@@ -535,8 +697,8 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const s = getStore(ctx);
-      const q = getQueue(ctx);
+      const s = createTaskStore(ctx.cwd);
+      const q = createQueueManager(createTaskStore(ctx.cwd));
       const task = s.get(params.taskId);
       if (!task) {
         return {
@@ -595,7 +757,7 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const s = getStore(ctx);
+      const s = createTaskStore(ctx.cwd);
       const parent = s.get(params.parentId);
       if (!parent) {
         return {
@@ -643,7 +805,7 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const s = getStore(ctx);
+      const s = createTaskStore(ctx.cwd);
       let tasks = [...s.list()];
       if (params.phase) tasks = tasks.filter((t) => t.phase === params.phase);
 
@@ -704,7 +866,7 @@ export default function (pi: ExtensionAPI) {
 
     // Inject relevant project memories
     try {
-      const executing = getStore(ctx)
+      const executing = createTaskStore(ctx.cwd)
         .list()
         .filter((t) => t.phase === "executing");
       if (executing.length > 0) {
@@ -778,10 +940,10 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("board", {
     description: "Open kanban board (vim keys: hjkl, q to quit)",
     handler: async (_args: string, ctx: ExtensionCommandContext) => {
-      const s = getStore(ctx);
+      const s = createTaskStore(ctx.cwd);
 
       // ── Stuck task detection ──
-      const stuck = findStuckTasks(ctx);
+      const stuck = findStuckTasks(ctx.cwd);
       if (stuck.length > 0) {
         for (const st of stuck) {
           const recover = await ctx.ui.confirm(
@@ -802,6 +964,27 @@ export default function (pi: ExtensionAPI) {
         }
       }
 
+      // Show completion result from background execution
+      const execResult = consumeExecResult(ctx.cwd);
+      if (execResult) {
+        const icon = execResult.verdict === "APPROVE" ? "\u2713" : "\u2717";
+        const cost = execResult.cost ? ` ($${execResult.cost.toFixed(4)})` : "";
+        ctx.ui.notify(
+          `${icon} ${execResult.taskId}: ${execResult.verdict}${cost} — ${execResult.title}`,
+          execResult.verdict === "APPROVE" ? "info" : "error",
+        );
+      }
+
+      const bctx: BoardContext = {
+        store: s,
+        cwd: ctx.cwd,
+        notify: (msg, level) => ctx.ui.notify(msg, level),
+        input: (prompt) => ctx.ui.input(prompt),
+        pi,
+        launchExecution,
+        cancelExecution: cancelActiveExecution,
+      };
+
       while (true) {
         const tasks = s.list();
         const action = await ctx.ui.custom(
@@ -809,84 +992,9 @@ export default function (pi: ExtensionAPI) {
           { overlay: true },
         );
 
-        if (!action || action.type === "quit") break;
-
-        if (action.type === "create") {
-          const title = await ctx.ui.input("Task title:");
-          if (!title) continue;
-          const content = await ctx.ui.input("Description (one line):");
-          const task = s.create(title, content ?? "");
-          ctx.ui.notify(`Created ${task.id}: ${task.title}`, "info");
-          continue;
-        }
-
-        if (action.type === "move") {
-          try {
-            const task = s.move(action.taskId, action.to);
-            ctx.ui.notify(
-              `Moved ${task.id} to ${PHASE_LABELS[action.to]}`,
-              "info",
-            );
-          } catch (err: any) {
-            ctx.ui.notify(err.message, "error");
-          }
-          continue;
-        }
-
-        if (action.type === "plan") {
-          const task = s.get(action.taskId);
-          if (!task) continue;
-          pi.sendUserMessage(
-            `Plan task ${task.id} "${task.title}":\n` +
-              `Use the subagent tool with a chain:\n` +
-              `1. "scout" finds code relevant to: ${task.title} — ${task.content}\n` +
-              `2. "planner" creates an implementation plan using {previous}\n\n` +
-              `Then call the save_plan tool with the task ID, goal, steps, validation, and acceptance criteria from the planner's output.`,
-          );
-          break;
-        }
-
-        if (action.type === "exec") {
-          const task = s.get(action.taskId);
-          if (!task) continue;
-
-          if (task.phase !== "executing") {
-            try {
-              s.move(task.id, "executing", "manual exec");
-              s.update(task.id, {
-                executionStartedAt: new Date().toISOString(),
-              });
-            } catch (err: any) {
-              ctx.ui.notify(err.message, "error");
-              continue;
-            }
-          }
-
-          executeTaskDirectly(task.id, ctx.cwd, (msg, level) =>
-            ctx.ui.notify(msg, level),
-          );
-          break;
-        }
-
-        if (action.type === "break") {
-          const task = s.get(action.taskId);
-          if (!task) continue;
-          try {
-            s.move(task.id, "archived", "broken into subtasks");
-          } catch {
-            /* continue anyway */
-          }
-          pi.sendUserMessage(
-            `Break down task ${task.id} "${task.title}" into 2-5 subtasks:\n` +
-              `${task.content}\n\n` +
-              `Use the subagent tool to invoke "planner" to analyze and decompose this task.\n` +
-              `Then call create_subtask for each piece with parentId="${task.id}".\n` +
-              `IMPORTANT: Include acceptanceCriteria for each subtask so they can be executed directly without a separate planning step.`,
-          );
-          break;
-        }
-
-        if (action.type === "detail") continue;
+        if (!action) break;
+        const result = await handleBoardActionAsync(action, bctx);
+        if (result === "break" || result === "return") break;
       }
     },
   });
@@ -894,7 +1002,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("task", {
     description: "Task management: create, list, show, plan, exec, move",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
-      const s = getStore(ctx);
+      const s = createTaskStore(ctx.cwd);
       const parts = args.trim().split(/\s+/);
       const sub = parts[0] ?? "list";
 
@@ -1024,7 +1132,7 @@ export default function (pi: ExtensionAPI) {
           }
         }
 
-        executeTaskDirectly(task.id, ctx.cwd, (msg, level) =>
+        launchExecution(task.id, ctx.cwd, (msg, level) =>
           ctx.ui.notify(msg, level),
         );
         return;
@@ -1040,7 +1148,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("queue", {
     description: "Queue automation: start, stop, status",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
-      const q = getQueue(ctx);
+      const q = createQueueManager(createTaskStore(ctx.cwd));
       const sub = args.trim().split(/\s+/)[0] ?? "status";
 
       if (sub === "start") {
@@ -1048,11 +1156,11 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify("Queue started. Ready tasks will auto-dispatch.", "info");
         const taskId = q.pick();
         if (taskId) {
-          const s = getStore(ctx);
+          const s = createTaskStore(ctx.cwd);
           const task = s.get(taskId);
           if (task) {
             s.update(taskId, { executionStartedAt: new Date().toISOString() });
-            executeTaskDirectly(taskId, ctx.cwd, (msg, level) =>
+            launchExecution(taskId, ctx.cwd, (msg, level) =>
               ctx.ui.notify(msg, level),
             );
           }
@@ -1067,7 +1175,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       const state = q.state();
-      const s = getStore(ctx);
+      const s = createTaskStore(ctx.cwd);
       const tasks = s.list();
       const counts = PHASES.map(
         (p) =>
@@ -1107,10 +1215,41 @@ export default function (pi: ExtensionAPI) {
 
   // ── /exec-status — Live execution progress ────────────────────────
 
+  pi.registerCommand("cancel", {
+    description: "Cancel the currently executing agent",
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
+      if (!activeExecution) {
+        ctx.ui.notify("No task currently executing.", "info");
+        return;
+      }
+
+      const taskId = args.trim().toUpperCase() || activeExecution.taskId;
+      const execCwd = activeExecution.projectCwd;
+      const execStore = createTaskStore(execCwd);
+      const task = execStore.get(taskId);
+
+      if (!task || task.phase !== "executing") {
+        ctx.ui.notify(`Task ${taskId} is not executing.`, "error");
+        return;
+      }
+
+      cancelActiveExecution();
+
+      try {
+        execStore.move(task.id, "ready", "cancelled by user");
+      } catch (err: any) {
+        ctx.ui.notify(err.message, "error");
+        return;
+      }
+
+      ctx.ui.notify(`Cancelled ${task.id}: ${task.title}`, "info");
+    },
+  });
+
   pi.registerCommand("exec-status", {
     description: "Show live execution progress for the current task",
     handler: async (_args: string, ctx: ExtensionCommandContext) => {
-      const s = getStore(ctx);
+      const s = createTaskStore(ctx.cwd);
       const executing = s.list().filter((t) => t.phase === "executing");
 
       if (executing.length === 0) {
@@ -1256,7 +1395,7 @@ export default function (pi: ExtensionAPI) {
     description: "Visualize context window token usage",
     handler: async (_args: string, ctx: ExtensionCommandContext) => {
       // Estimate token usage from current state
-      const s = getStore(ctx);
+      const s = createTaskStore(ctx.cwd);
       const tasks = s.list();
       const executing = tasks.filter((t) => t.phase === "executing");
 
@@ -1309,56 +1448,113 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      // Default: visual dashboard
-      registry.sync();
-      const projects = registry.list();
+      // Projects dashboard and project board run as sequential phases,
+      // never nested. "select" breaks the projects loop, runs the board,
+      // then re-enters the projects loop. "exec" returns from the handler
+      // immediately so pi can repaint cleanly.
 
-      const action = await ctx.ui.custom(
-        (_tui, theme, _kb, done) =>
-          new ProjectDashboardComponent(projects, theme, done),
-        { overlay: true },
-      );
+      // eslint-disable-next-line no-constant-condition
+      projects: while (true) {
+        // ── Phase 1: Projects dashboard ──
+        let selectedPath: string | null = null;
 
-      if (action?.type === "select" && action.projectPath) {
-        ctx.ui.notify(`Selected: ${action.projectPath}`, "info");
-      }
-    },
-  });
+        while (true) {
+          registry.sync();
+          const projects = registry.list();
 
-  // ── /board --all — Unified cross-project board ────────────────────
-
-  pi.registerCommand("board-all", {
-    description: "Unified kanban board across all registered projects",
-    handler: async (_args: string, ctx: ExtensionCommandContext) => {
-      registry.sync();
-      const allTasks = registry.allTasks();
-
-      if (allTasks.length === 0) {
-        ctx.ui.notify("No tasks across any registered project.", "info");
-        return;
-      }
-
-      // Display as grouped list (full kanban for cross-project is complex — start with list view)
-      const lines = [
-        `**All Tasks** (${allTasks.length} across ${registry.list().length} projects)`,
-        "",
-      ];
-
-      for (const phase of PHASES) {
-        const phaseTasks = allTasks.filter((t) => t.phase === phase);
-        if (phaseTasks.length === 0) continue;
-        lines.push(`### ${PHASE_LABELS[phase]} (${phaseTasks.length})`);
-        for (const t of phaseTasks) {
-          const criteria = t.acceptanceCriteria.length;
-          const plan = t.plan ? " [planned]" : "";
-          lines.push(
-            `  [${t.project}] ${t.id}: ${t.title} (${criteria} criteria${plan})`,
+          const action = await ctx.ui.custom(
+            (_tui, theme, _kb, done) =>
+              new ProjectDashboardComponent(projects, theme, done),
+            { overlay: true },
           );
-        }
-        lines.push("");
-      }
 
-      ctx.ui.notify(lines.join("\n"), "info");
+          if (!action || action.type === "quit") return;
+
+          if (action.type === "add") {
+            const repos = scanGitRepos();
+            if (repos.length === 0) {
+              ctx.ui.notify("No git repos found.", "error");
+              continue;
+            }
+
+            const pick = await ctx.ui.custom(
+              (_tui, theme, _kb, done) =>
+                new PickerComponent(repos, "Add Project", theme, done),
+              { overlay: true },
+            );
+
+            if (pick?.type === "select" && pick.value) {
+              const entry = registry.register(pick.value);
+              ctx.ui.notify(
+                `Registered: ${entry.name} (${entry.path})`,
+                "info",
+              );
+            }
+            continue;
+          }
+
+          if (action.type === "remove" && action.projectPath) {
+            const homePath = action.projectPath.replace(
+              process.env.HOME || "",
+              "~",
+            );
+            const confirm = await ctx.ui.confirm("Remove project?", homePath);
+            if (confirm) {
+              registry.unregister(action.projectPath);
+              ctx.ui.notify(`Removed: ${homePath}`, "info");
+            }
+            continue;
+          }
+
+          if (action.type === "select" && action.projectPath) {
+            selectedPath = action.projectPath;
+            break; // exit projects loop, enter board phase
+          }
+        }
+
+        // ── Phase 2: Project board (separate overlay) ──
+        if (!selectedPath) continue;
+        const projectStore = createTaskStore(selectedPath);
+        const projectCwd = selectedPath;
+
+        const tasks = projectStore.list();
+        if (tasks.length === 0) {
+          ctx.ui.notify(
+            `No tasks in ${projectCwd.replace(process.env.HOME || "", "~")}`,
+            "info",
+          );
+          continue projects;
+        }
+
+        const bctx: BoardContext = {
+          store: projectStore,
+          cwd: projectCwd,
+          notify: (msg, level) => ctx.ui.notify(msg, level),
+          input: (prompt) => ctx.ui.input(prompt),
+          pi,
+          launchExecution,
+          cancelExecution: cancelActiveExecution,
+        };
+
+        while (true) {
+          const freshTasks = projectStore.list();
+          const boardAction = await ctx.ui.custom(
+            (_tui, theme, _kb, done) =>
+              new KanbanBoard(freshTasks, theme, done),
+            { overlay: true },
+          );
+
+          if (!boardAction) {
+            continue projects;
+          }
+
+          const result = await handleBoardActionAsync(boardAction, bctx);
+          if (result === "return") return;
+          if (result === "break") {
+            continue projects;
+          }
+        }
+      }
     },
   });
 
@@ -1367,7 +1563,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("pr", {
     description: "Create a GitHub PR from a completed task",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
-      const s = getStore(ctx);
+      const s = createTaskStore(ctx.cwd);
       const taskId = args.trim().toUpperCase();
 
       if (!taskId) {
@@ -1409,5 +1605,22 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     registry.ensureRegistered(ctx.cwd);
+
+    // Show completion result from a previous background execution
+    const result = consumeExecResult(ctx.cwd);
+    if (result) {
+      const icon = result.verdict === "APPROVE" ? "\u2713" : "\u2717";
+      const cost = result.cost ? ` ($${result.cost.toFixed(4)})` : "";
+      ctx.ui.notify(
+        `${icon} ${result.taskId}: ${result.verdict}${cost} — ${result.title}`,
+        result.verdict === "APPROVE" ? "info" : "error",
+      );
+    }
+  });
+
+  // ── Cleanup on session shutdown ──────────────────────────────────
+
+  pi.on("session_shutdown", async () => {
+    cancelActiveExecution();
   });
 }

@@ -6,10 +6,11 @@
  */
 
 import type { Focusable, Theme } from "@mariozechner/pi-tui";
-import { matchesKey, visibleWidth } from "@mariozechner/pi-tui";
+import { matchesKey } from "@mariozechner/pi-tui";
 import type { BoardAction, Phase, Task } from "./types.js";
 import { PHASE_LABELS } from "./types.js";
 import { getValidTargets } from "./state-machine.js";
+import { BoxFrame } from "./tui-frame.js";
 
 const BOARD_PHASES: readonly Phase[] = [
   "backlog",
@@ -93,7 +94,14 @@ export class KanbanBoard implements Focusable {
       if (task) this.done({ type: "plan", taskId: task.id });
     } else if (data === "e") {
       const task = this.selectedTask();
-      if (task) this.done({ type: "exec", taskId: task.id });
+      if (task && task.phase !== "complete" && task.phase !== "executing") {
+        this.done({ type: "exec", taskId: task.id });
+      }
+    } else if (data === "x") {
+      const task = this.selectedTask();
+      if (task && task.phase === "executing") {
+        this.done({ type: "cancel", taskId: task.id });
+      }
     } else if (data === "m") {
       const task = this.selectedTask();
       if (task) {
@@ -155,8 +163,6 @@ export class KanbanBoard implements Focusable {
   private renderBoard(width: number): string[] {
     const th = this.theme;
     const colCount = this.columns.length;
-    // Total width = 1 (left border) + colCount * colWidth + colCount (inner + right borders)
-    // Solve: colWidth = floor((width - 1 - colCount) / colCount)
     const colWidth = Math.max(
       12,
       Math.floor((width - 1 - colCount) / colCount),
@@ -165,11 +171,14 @@ export class KanbanBoard implements Focusable {
     const maxRows = 12;
     const lines: string[] = [];
 
+    // Use BoxFrame for hint bar (boxWidth = totalWidth)
+    const hintFrame = new BoxFrame(totalWidth, th);
+
     // ── Top border ──
     lines.push(
       th.fg(
         "border",
-        this.boxLine(
+        hintFrame.multiColLine(
           "\u256d",
           "\u2500",
           colWidth,
@@ -191,7 +200,7 @@ export class KanbanBoard implements Focusable {
         : th.fg("muted", label);
       header +=
         " " +
-        this.padStyled(styled, label, colWidth - 2) +
+        hintFrame.pad(styled, label, colWidth - 2) +
         " " +
         th.fg("border", "\u2502");
     }
@@ -201,7 +210,7 @@ export class KanbanBoard implements Focusable {
     lines.push(
       th.fg(
         "border",
-        this.boxLine(
+        hintFrame.multiColLine(
           "\u251c",
           "\u2500",
           colWidth,
@@ -239,8 +248,7 @@ export class KanbanBoard implements Focusable {
             cell = th.fg("dim", ` ${id}`) + " " + th.fg("text", title);
           }
 
-          // Pad first, then apply reverse video so highlight fills the column
-          const padded = this.padStyled(cell, plain, colWidth);
+          const padded = hintFrame.pad(cell, plain, colWidth);
           row +=
             (isSelected ? `\x1b[7m${padded}\x1b[27m` : padded) +
             th.fg("border", "\u2502");
@@ -249,51 +257,52 @@ export class KanbanBoard implements Focusable {
       lines.push(row);
     }
 
-    // ── Bottom border ──
+    // ── Bottom of board ──
     lines.push(
       th.fg(
         "border",
-        this.boxLine(
-          "\u2570",
+        hintFrame.multiColLine(
+          "\u251c",
           "\u2500",
           colWidth,
           colCount,
           "\u2534",
-          "\u256f",
+          "\u2524",
         ),
       ),
     );
 
-    // ── Status line ──
+    // ── Status line (inside border) ──
     const selected = this.selectedTask();
     if (selected) {
       const criteria = selected.acceptanceCriteria.length;
       const hasPlan = selected.plan ? "planned" : "no plan";
       const info = `${selected.id}: ${selected.title}  [${hasPlan}, ${criteria} criteria]`;
-      lines.push(th.fg("dim", ` ${info.slice(0, width - 2)}`));
+      lines.push(
+        hintFrame.row(
+          th.fg("dim", info.slice(0, hintFrame.inner)),
+          info.slice(0, hintFrame.inner),
+        ),
+      );
     } else {
-      lines.push(th.fg("dim", " No task selected"));
+      lines.push(
+        hintFrame.row(th.fg("dim", "No task selected"), "No task selected"),
+      );
     }
 
-    // ── Keybinding help ──
-    lines.push("");
+    // ── Keybinding hint bar ──
     lines.push(
-      th.fg("muted", " hjkl") +
-        th.fg("dim", " nav  ") +
-        th.fg("muted", "Enter") +
-        th.fg("dim", " detail  ") +
-        th.fg("muted", "c") +
-        th.fg("dim", " create  ") +
-        th.fg("muted", "p") +
-        th.fg("dim", " plan  ") +
-        th.fg("muted", "e") +
-        th.fg("dim", " exec  ") +
-        th.fg("muted", "m") +
-        th.fg("dim", " move  ") +
-        th.fg("muted", "b") +
-        th.fg("dim", " break  ") +
-        th.fg("muted", "q") +
-        th.fg("dim", " quit"),
+      ...hintFrame.hintBar([
+        { key: "hjkl", label: "nav" },
+        { key: "Enter", label: "detail" },
+        { key: "c", label: "create" },
+        { key: "p", label: "plan" },
+        { key: "e", label: "exec" },
+        { key: "x", label: "cancel" },
+        { key: "m", label: "move" },
+        { key: "b", label: "break" },
+        { key: "q", label: "quit" },
+      ]),
     );
 
     return lines;
@@ -305,17 +314,12 @@ export class KanbanBoard implements Focusable {
     const task = this.selectedTask();
     if (!task) return board;
 
-    const overlayWidth = Math.min(30, width - 4);
-    const inner = overlayWidth - 2;
+    const overlayFrame = new BoxFrame(Math.min(30, width - 4), th);
     const overlayLines: string[] = [];
 
+    overlayLines.push(overlayFrame.topBorder());
     overlayLines.push(
-      th.fg("border", "\u256d" + "\u2500".repeat(inner) + "\u256e"),
-    );
-    overlayLines.push(
-      th.fg("border", "\u2502") +
-        this.padStyled(th.fg("accent", " Move to:"), " Move to:", inner) +
-        th.fg("border", "\u2502"),
+      overlayFrame.row(th.fg("accent", " Move to:"), " Move to:"),
     );
 
     for (let i = 0; i < this.moveTargets.length; i++) {
@@ -327,27 +331,25 @@ export class KanbanBoard implements Focusable {
         i === this.moveIndex
           ? th.fg("accent", th.bold(plain))
           : th.fg("text", plain);
-      overlayLines.push(
-        th.fg("border", "\u2502") +
-          this.padStyled(styled, plain, inner) +
-          th.fg("border", "\u2502"),
-      );
+      overlayLines.push(overlayFrame.row(styled, plain));
     }
 
     overlayLines.push(
-      th.fg("border", "\u2502") +
-        this.padStyled(th.fg("dim", " jk Enter Esc"), " jk Enter Esc", inner) +
-        th.fg("border", "\u2502"),
-    );
-    overlayLines.push(
-      th.fg("border", "\u2570" + "\u2500".repeat(inner) + "\u256f"),
+      ...overlayFrame.hintBar([
+        { key: "jk", label: "nav" },
+        { key: "Enter", label: "select" },
+        { key: "Esc", label: "cancel" },
+      ]),
     );
 
     const startRow = Math.max(
       2,
       Math.floor((board.length - overlayLines.length) / 2),
     );
-    const startCol = Math.max(0, Math.floor((width - overlayWidth) / 2));
+    const startCol = Math.max(
+      0,
+      Math.floor((width - overlayFrame.boxWidth) / 2),
+    );
 
     const result = [...board];
     for (let i = 0; i < overlayLines.length; i++) {
@@ -364,39 +366,7 @@ export class KanbanBoard implements Focusable {
     const task = this.selectedTask();
     if (!task) return [th.fg("error", "No task selected")];
 
-    const boxWidth = Math.min(width - 2, 90);
-    const inner = boxWidth - 4; // 2 border chars + 2 padding chars
-
-    const row = (content: string, plain: string): string => {
-      return (
-        th.fg("border", "\u2502") +
-        " " +
-        this.padStyled(content, plain, inner) +
-        " " +
-        th.fg("border", "\u2502")
-      );
-    };
-
-    const emptyRow = (): string => row("", "");
-
-    const divider = (label?: string): string => {
-      if (!label) {
-        return th.fg(
-          "border",
-          "\u251c" + "\u2500".repeat(boxWidth - 2) + "\u2524",
-        );
-      }
-      const labelStyled = ` ${th.fg("accent", th.bold(label))} `;
-      const labelPlain = ` ${label} `;
-      const remaining = boxWidth - 2 - labelPlain.length;
-      const left = 2;
-      const right = Math.max(0, remaining - left);
-      return (
-        th.fg("border", "\u251c" + "\u2500".repeat(left)) +
-        labelStyled +
-        th.fg("border", "\u2500".repeat(right) + "\u2524")
-      );
-    };
+    const f = new BoxFrame(Math.min(width - 2, 90), th);
 
     const wrapText = (text: string, maxWidth: number): string[] => {
       const result: string[] = [];
@@ -417,21 +387,17 @@ export class KanbanBoard implements Focusable {
       return result;
     };
 
-    const allLines: string[] = [];
-
     // ── Pinned header ──
     const header: string[] = [];
-    header.push(
-      th.fg("border", "\u256d" + "\u2500".repeat(boxWidth - 2) + "\u256e"),
-    );
+    header.push(f.topBorder());
 
     const titleLine = `${task.id}: ${task.title}`;
-    header.push(row(th.fg("accent", th.bold(titleLine)), titleLine));
+    header.push(f.row(th.fg("accent", th.bold(titleLine)), titleLine));
 
     const phaseBadge = ` ${PHASE_LABELS[task.phase].toUpperCase()} `;
     const metaLine = `[${phaseBadge.trim()}]  Created: ${task.created.slice(0, 10)}`;
     header.push(
-      row(
+      f.row(
         th.fg("muted", "[") +
           th.fg("success", phaseBadge.trim()) +
           th.fg("muted", "]") +
@@ -444,39 +410,42 @@ export class KanbanBoard implements Focusable {
     const body: string[] = [];
 
     // ── Description ──
-    body.push(divider("Description"));
-    for (const line of wrapText(task.content, inner)) {
-      body.push(row(th.fg("text", line), line));
+    body.push(f.divider("Description"));
+    for (const line of wrapText(task.content, f.inner)) {
+      body.push(f.row(th.fg("text", line), line));
     }
 
     // ── Acceptance Criteria ──
     if (task.acceptanceCriteria.length > 0) {
-      body.push(divider("Acceptance Criteria"));
+      body.push(f.divider("Acceptance Criteria"));
       for (let i = 0; i < task.acceptanceCriteria.length; i++) {
         const c = task.acceptanceCriteria[i];
         const prefix = `${i + 1}. `;
-        for (const line of wrapText(prefix + c, inner)) {
-          body.push(row(th.fg("text", line), line));
+        for (const line of wrapText(prefix + c, f.inner)) {
+          body.push(f.row(th.fg("text", line), line));
         }
       }
     }
 
     // ── Plan ──
     if (task.plan) {
-      body.push(divider("Plan"));
+      body.push(f.divider("Plan"));
 
       const goalLine = `Goal: ${task.plan.goal}`;
       body.push(
-        row(th.fg("muted", "Goal: ") + th.fg("text", task.plan.goal), goalLine),
+        f.row(
+          th.fg("muted", "Goal: ") + th.fg("text", task.plan.goal),
+          goalLine,
+        ),
       );
-      body.push(emptyRow());
+      body.push(f.emptyRow());
 
       for (let i = 0; i < task.plan.steps.length; i++) {
         const step = task.plan.steps[i];
         const prefix = `  ${i + 1}. `;
-        for (const line of wrapText(prefix + step, inner)) {
+        for (const line of wrapText(prefix + step, f.inner)) {
           body.push(
-            row(
+            f.row(
               th.fg("dim", line.slice(0, prefix.length)) +
                 th.fg("text", line.slice(prefix.length)),
               line,
@@ -486,18 +455,18 @@ export class KanbanBoard implements Focusable {
       }
 
       if (task.plan.validation.length > 0) {
-        body.push(emptyRow());
-        body.push(row(th.fg("muted", "Validation:"), "Validation:"));
+        body.push(f.emptyRow());
+        body.push(f.row(th.fg("muted", "Validation:"), "Validation:"));
         for (const v of task.plan.validation) {
           const line = `  \u2022 ${v}`;
-          body.push(row(th.fg("dim", "  \u2022 ") + th.fg("text", v), line));
+          body.push(f.row(th.fg("dim", "  \u2022 ") + th.fg("text", v), line));
         }
       }
     }
 
     // ── History ──
     if (task.history.length > 0) {
-      body.push(divider("History"));
+      body.push(f.divider("History"));
       for (const h of task.history) {
         const date = h.at.slice(0, 16).replace("T", " ");
         const reason = h.reason ? ` (${h.reason})` : "";
@@ -509,14 +478,13 @@ export class KanbanBoard implements Focusable {
           " \u2192 " +
           th.fg("accent", h.to) +
           (h.reason ? th.fg("dim", ` (${h.reason})`) : "");
-        body.push(row(styled, plain));
+        body.push(f.row(styled, plain));
       }
     }
 
     // ── Fixed-height viewport ──
     const viewportHeight = 20;
 
-    // Clamp scroll so body always fills the viewport
     const scrollMax = Math.max(0, body.length - viewportHeight);
     this.detailScroll = Math.min(this.detailScroll, scrollMax);
 
@@ -525,64 +493,22 @@ export class KanbanBoard implements Focusable {
       this.detailScroll + viewportHeight,
     );
 
-    // Pad with empty bordered rows if body is shorter than viewport
     while (scrolledBody.length < viewportHeight) {
-      scrolledBody.push(row("", ""));
+      scrolledBody.push(f.row("", ""));
     }
 
-    // ── Pinned footer ──
-    const footer: string[] = [];
-    footer.push(
-      th.fg("border", "\u2570" + "\u2500".repeat(boxWidth - 2) + "\u256f"),
-    );
-    footer.push("");
-
+    // ── Pinned footer with scroll info ──
     const scrollInfo =
       body.length > viewportHeight
-        ? th.fg(
-            "dim",
-            ` (${this.detailScroll + 1}-${Math.min(this.detailScroll + viewportHeight, body.length)}/${body.length})`,
-          )
+        ? ` (${this.detailScroll + 1}-${Math.min(this.detailScroll + viewportHeight, body.length)}/${body.length})`
         : "";
 
-    footer.push(
-      th.fg("muted", " jk") +
-        th.fg("dim", " scroll  ") +
-        th.fg("muted", "q/Esc") +
-        th.fg("dim", " back") +
-        scrollInfo,
-    );
+    const footer = f.hintBar([
+      { key: "jk", label: "scroll" + scrollInfo },
+      { key: "q/Esc", label: "back" },
+    ]);
 
     return [...header, ...scrolledBody, ...footer];
-  }
-
-  // ── Helpers ──────────────────────────────────────────────────────
-
-  /** Pad styled text to targetWidth using the plain text for width calculation. */
-  private padStyled(
-    styled: string,
-    plain: string,
-    targetWidth: number,
-  ): string {
-    const vis = visibleWidth(plain);
-    const padding = Math.max(0, targetWidth - vis);
-    return styled + " ".repeat(padding);
-  }
-
-  /** Build a box-drawing line: left + (fill * colWidth + sep) * count + right */
-  private boxLine(
-    left: string,
-    fill: string,
-    colWidth: number,
-    count: number,
-    sep: string,
-    right: string,
-  ): string {
-    const segments: string[] = [];
-    for (let i = 0; i < count; i++) {
-      segments.push(fill.repeat(colWidth));
-    }
-    return left + segments.join(sep) + right;
   }
 
   invalidate(): void {}
