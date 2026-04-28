@@ -42,12 +42,13 @@ import {
 } from "./project-memory.js";
 import { buildRepoMap, formatRepoMap } from "./repo-map.js";
 import { type TmuxPane, openTaskPane } from "./tmux-pane.js";
-import { runTaskChain, loadAgent, runAgent } from "./direct-exec.js";
+import { runTaskChain } from "./direct-exec.js";
+import { AgentPool } from "./worker-pool/pool.js";
 import { createProjectRegistry } from "./project-registry.js";
 import { createWorktreeManager } from "./worktree.js";
 import { ContextVizComponent, estimateBreakdown } from "./context-viz.js";
 import { createPR } from "./github-pr.js";
-import { ExecStatusComponent } from "./tui-exec-status.js";
+import { WorkerStatusComponent } from "./tui-worker-status.js";
 import { StatsDashboardComponent } from "./tui-stats.js";
 import { ProjectDashboardComponent } from "./tui-projects.js";
 import { PickerComponent } from "./tui-picker.js";
@@ -63,6 +64,7 @@ export default function (pi: ExtensionAPI) {
   } | null = null;
   const registry = createProjectRegistry();
   const worktree = createWorktreeManager();
+  const pool = new AgentPool({ maxPoolSize: 8, timeoutMs: 600_000 });
 
   /** Cancel the active execution (abort process, close pane, clear state). */
   function cancelActiveExecution(): void {
@@ -256,6 +258,8 @@ export default function (pi: ExtensionAPI) {
     safe(`Executing ${taskId}: ${task.title}`, "info");
 
     const { workerResult, reviewerResult, verdict } = await runTaskChain(
+      pool,
+      taskId,
       taskPrompt,
       cwd,
       activePane,
@@ -1213,7 +1217,7 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  // ── /exec-status — Live execution progress ────────────────────────
+  // ── /cancel & /worker-status — Execution control ──────────────────
 
   pi.registerCommand("cancel", {
     description: "Cancel the currently executing agent",
@@ -1246,28 +1250,22 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("exec-status", {
-    description: "Show live execution progress for the current task",
+  pi.registerCommand("worker-status", {
+    description: "Show live worker pool status for executing agents",
     handler: async (_args: string, ctx: ExtensionCommandContext) => {
       const s = createTaskStore(ctx.cwd);
       const executing = s.list().filter((t) => t.phase === "executing");
+      const taskTitle =
+        executing.length > 0 ? executing[0].title : "(no active task)";
 
-      if (executing.length === 0) {
-        ctx.ui.notify("No task currently executing.", "info");
+      if (pool.size === 0 && executing.length === 0) {
+        ctx.ui.notify("No agents in pool and no task executing.", "info");
         return;
       }
 
-      const task = executing[0];
-      const logFile = path.join(ctx.cwd, ".pi", "tasks", `${task.id}-live.log`);
-
       await ctx.ui.custom(
         (_tui, theme, _kb, done) =>
-          new ExecStatusComponent(
-            task,
-            fs.existsSync(logFile) ? logFile : null,
-            theme,
-            done,
-          ),
+          new WorkerStatusComponent(pool, taskTitle, theme, done),
         { overlay: true },
       );
     },
@@ -1622,5 +1620,6 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_shutdown", async () => {
     cancelActiveExecution();
+    await pool.dispose();
   });
 }

@@ -32,7 +32,7 @@ Specialized agent definitions that run as isolated pi processes.
 | Command | Type | Description |
 |---------|------|-------------|
 | `/board` | TUI | Kanban board with vim keys (hjkl) |
-| `/exec-status` | TUI (live) | Worker/reviewer progress, auto-updates |
+| `/worker-status` | TUI (live) | Worker pool agent status, usage, auto-updates |
 | `/stats` | TUI | Outcome metrics with bar charts |
 | `/projects` | TUI | Project dashboard with fuzzy picker, cross-project board |
 | `/context` | TUI | Token usage visualization |
@@ -56,7 +56,8 @@ Specialized agent definitions that run as isolated pi processes.
 
 ### Execution
 - **Background execution** — Tasks run in the background; user retains full session control. Completion notifications via file-based pickup on `/board` open and session start
-- **Direct execution** — Spawns worker/reviewer processes directly, bypasses main LLM (40-50% token savings)
+- **Worker pool** — RPC-based agent pool with persistent context, proper state tracking (starting/idle/streaming/dead), and per-agent usage metrics
+- **Direct execution** — Spawns worker/reviewer through pool, bypasses main LLM (40-50% token savings)
 - **Git worktree isolation** — Each task runs in `../project-worktrees/TASK-N/`, squash-merge on approve
 - **WIP commits** — Worker commits incrementally, reviewer squashes into one clean commit
 - **Progress tracking** — Worker writes `<TASK-ID>-progress.md` for crash recovery
@@ -76,7 +77,7 @@ Specialized agent definitions that run as isolated pi processes.
 
 ### TUI
 - **Kanban board** — 4-column board, vim keys, bordered task detail with fixed-height scroll
-- **Execution progress** — Live-updating overlay with worker/reviewer status
+- **Worker pool status** — Live-updating overlay querying pool state directly (no log parsing)
 - **Stats dashboard** — Bar charts for success rate and gate failures
 - **Project dashboard** — Cross-project view with per-project task counts, fuzzy picker for adding projects
 - **Context visualization** — Token usage breakdown with colored bars
@@ -131,7 +132,7 @@ Or interactively in pi:
   e → execute (worker → reviewer in worktree)
   x → cancel executing task
   m → move between phases
-/exec-status                            # watch live progress
+/worker-status                          # watch live pool status
 /stats                                  # see metrics
 /pr                                     # create PR
 ```
@@ -154,9 +155,9 @@ Cross-project:
                       │   ├── createTaskStore(cwd)     → fresh store for correct project
                       │   ├── worktree.create(taskId)  → ../project-worktrees/TASK-N/
                       │   ├── openTaskPane()            → tmux side pane
-                      │   ├── runTaskChain()
-                      │   │   ├── runAgent(worker)      → pi --mode json (in worktree)
-                      │   │   └── runAgent(reviewer)    → pi --mode json (in worktree)
+                      │   ├── runTaskChain(pool, ...)
+                      │   │   ├── pool.spawn(worker)    → pi --mode rpc (in worktree)
+                      │   │   └── pool.spawn(reviewer)  → pi --mode rpc (in worktree)
                       │   ├── verdict == APPROVE?
                       │   │   ├── yes → squash-merge → complete → record outcome → next task
                       │   │   └── no  → back to ready, worktree preserved for rework
@@ -181,7 +182,6 @@ Cross-project:
 
 ### Low Priority
 - **Web UI** — Browser-based kanban and execution streaming
-- **Subagent pool** — Long-lived agents on Unix sockets (no cold start)
 - **A2A protocol** — Agent-to-agent communication with human approval
 - **Prompt optimization** — Automatic prompt tuning from outcome data
 - **Full tree-sitter repo map** — AST-parsed symbol graph with PageRank
@@ -220,13 +220,17 @@ extensions/task-orchestrator/
 ├── tui-frame.ts           # BoxFrame — shared box-drawing primitives
 ├── tui-projects.ts        # ProjectDashboardComponent
 ├── tui-picker.ts          # PickerComponent — fuzzy filterable list
-├── tui-exec-status.ts     # ExecStatusComponent — live progress
+├── tui-worker-status.ts   # WorkerStatusComponent — live pool status
 ├── tui-stats.ts           # StatsDashboardComponent
 ├── context-viz.ts         # ContextVizComponent — token usage
+├── worker-pool/
+│   ├── types.ts           # RpcAgentState, UsageStats, PoolEntry, etc.
+│   ├── rpc-agent.ts       # RpcAgent — pi --mode rpc subprocess wrapper
+│   └── pool.ts            # AgentPool — spawn, send, kill, list, usage tracking
 ├── task-store.ts          # file-backed TaskStore (stateless, cwd per call)
 ├── state-machine.ts       # phase transition guards
 ├── queue-manager.ts       # FIFO dispatcher (in-memory, WIP=1)
-├── direct-exec.ts         # agent process spawning (runAgent, runTaskChain)
+├── direct-exec.ts         # runTaskChain via worker pool
 ├── project-registry.ts    # cross-project registry (~/.pi/projects.json)
 ├── outcome-store.ts       # completion metrics (outcomes.jsonl)
 ├── project-memory.ts      # co-edit pattern extraction

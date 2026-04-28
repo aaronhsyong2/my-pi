@@ -1,269 +1,65 @@
 /**
- * Task Orchestrator — Direct agent execution
+ * Task Orchestrator — Direct agent execution via worker pool
  *
- * Spawns pi processes directly instead of routing through the main LLM.
- * Eliminates 2-3 unnecessary LLM reasoning calls per task execution.
- *
- * Based on the subagent extension's runSingleAgent() pattern.
+ * Spawns agents through an AgentPool (RPC-based, long-lived processes)
+ * instead of one-shot subprocesses. Provides the same runTaskChain()
+ * interface but with proper state tracking and usage metrics.
  */
 
-import { spawn } from "node:child_process";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import { getAgentDir, parseFrontmatter } from "@mariozechner/pi-coding-agent";
+import type { AgentPool } from "./worker-pool/pool.js";
+import { loadAgentConfig, type AgentConfig } from "./worker-pool/rpc-agent.js";
+import type { RpcPromptResult } from "./worker-pool/types.js";
 import type { TmuxPane } from "./tmux-pane.js";
 
-export interface AgentConfig {
-  readonly name: string;
-  readonly model?: string;
-  readonly tools?: readonly string[];
-  readonly systemPrompt: string;
-}
+export type { AgentConfig };
+export { loadAgentConfig };
 
 export interface AgentResult {
   readonly agent: string;
   readonly exitCode: number;
   readonly output: string;
-  readonly stderr: string;
   readonly turns: number;
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly cost: number;
 }
 
-/** Load an agent definition from ~/.pi/agent/agents/<name>.md */
-export function loadAgent(name: string): AgentConfig | null {
-  const agentDir = path.join(getAgentDir(), "agents");
-  const filePath = path.join(agentDir, `${name}.md`);
-  if (!fs.existsSync(filePath)) return null;
-
-  const content = fs.readFileSync(filePath, "utf-8");
-  const { frontmatter, body } =
-    parseFrontmatter<Record<string, string>>(content);
-
-  if (!frontmatter.name) return null;
-
-  const tools = frontmatter.tools
-    ?.split(",")
-    .map((t: string) => t.trim())
-    .filter(Boolean);
-
+function toAgentResult(agent: string, result: RpcPromptResult): AgentResult {
   return {
-    name: frontmatter.name,
-    model: frontmatter.model,
-    tools: tools && tools.length > 0 ? tools : undefined,
-    systemPrompt: body,
+    agent,
+    exitCode: result.errorMessage ? 1 : 0,
+    output: result.response,
+    turns: result.usage.turns,
+    inputTokens: result.usage.input,
+    outputTokens: result.usage.output,
+    cost: result.usage.cost,
   };
 }
 
-/** Determine how to invoke pi (handles running from source vs installed) */
-function getPiInvocation(args: string[]): { command: string; args: string[] } {
-  const currentScript = process.argv[1];
-  const isBunVirtualScript = currentScript?.startsWith("/$bunfs/root/");
-  if (currentScript && !isBunVirtualScript && fs.existsSync(currentScript)) {
-    return { command: process.execPath, args: [currentScript, ...args] };
-  }
-  const execName = path.basename(process.execPath).toLowerCase();
-  const isGenericRuntime = /^(node|bun)(\.exe)?$/.test(execName);
-  if (!isGenericRuntime) {
-    return { command: process.execPath, args };
-  }
-  return { command: "pi", args };
-}
-
-/** Write a system prompt to a temp file for --append-system-prompt */
-async function writeTempPrompt(
-  agentName: string,
-  prompt: string,
-): Promise<{ dir: string; filePath: string }> {
-  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-task-"));
-  const filePath = path.join(tmpDir, `prompt-${agentName}.md`);
-  await fs.promises.writeFile(filePath, prompt, {
-    encoding: "utf-8",
-    mode: 0o600,
-  });
-  return { dir: tmpDir, filePath };
-}
-
-/** Get the final text output from JSON event stream messages */
-function extractFinalOutput(messages: any[]): string {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg.role === "assistant") {
-      for (const part of msg.content) {
-        if (part.type === "text") return part.text;
-      }
-    }
-  }
-  return "";
-}
-
-/**
- * Spawn a pi process for an agent and return the result.
- * Streams progress to the tmux pane if provided.
- */
-export async function runAgent(
-  agent: AgentConfig,
-  task: string,
-  cwd: string,
-  pane: TmuxPane | null,
-  signal?: AbortSignal,
-): Promise<AgentResult> {
-  const args: string[] = ["--mode", "json", "-p", "--no-session"];
-  if (agent.model) args.push("--model", agent.model);
-  if (agent.tools && agent.tools.length > 0)
-    args.push("--tools", agent.tools.join(","));
-
-  let tmpDir: string | null = null;
-  let tmpFile: string | null = null;
-
-  const result: {
-    messages: any[];
-    stderr: string;
-    turns: number;
-    inputTokens: number;
-    outputTokens: number;
-    cost: number;
-  } = {
-    messages: [],
-    stderr: "",
+function errorAgentResult(agent: string, message: string): AgentResult {
+  return {
+    agent,
+    exitCode: 1,
+    output: message,
     turns: 0,
     inputTokens: 0,
     outputTokens: 0,
     cost: 0,
   };
-
-  try {
-    if (agent.systemPrompt.trim()) {
-      const tmp = await writeTempPrompt(agent.name, agent.systemPrompt);
-      tmpDir = tmp.dir;
-      tmpFile = tmp.filePath;
-      args.push("--append-system-prompt", tmpFile);
-    }
-
-    args.push(`Task: ${task}`);
-
-    let wasAborted = false;
-
-    const exitCode = await new Promise<number>((resolve) => {
-      const invocation = getPiInvocation(args);
-      const proc = spawn(invocation.command, invocation.args, {
-        cwd,
-        shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-
-      let buffer = "";
-
-      const processLine = (line: string) => {
-        if (!line.trim()) return;
-        let event: any;
-        try {
-          event = JSON.parse(line);
-        } catch {
-          return;
-        }
-
-        if (event.type === "message_end" && event.message) {
-          const msg = event.message;
-          result.messages.push(msg);
-
-          if (msg.role === "assistant") {
-            result.turns++;
-            const usage = msg.usage;
-            if (usage) {
-              result.inputTokens += usage.input || 0;
-              result.outputTokens += usage.output || 0;
-              result.cost += usage.cost?.total || 0;
-            }
-          }
-        }
-
-        if (event.type === "tool_result_end" && event.message) {
-          result.messages.push(event.message);
-        }
-
-        // Stream to tmux pane
-        if (pane?.active) {
-          if (event.type === "tool_execution_start") {
-            const name = event.toolName || event.name || "tool";
-            pane.writeLine(`  → ${name}`);
-          }
-          if (
-            event.type === "message_update" &&
-            event.assistantMessageEvent?.type === "text_delta"
-          ) {
-            // Don't flood the pane — only log substantial deltas
-          }
-        }
-      };
-
-      proc.stdout.on("data", (data: Buffer) => {
-        buffer += data.toString();
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
-        for (const line of lines) processLine(line);
-      });
-
-      proc.stderr.on("data", (data: Buffer) => {
-        result.stderr += data.toString();
-      });
-
-      proc.on("close", (code) => {
-        if (buffer.trim()) processLine(buffer);
-        resolve(code ?? 0);
-      });
-
-      proc.on("error", () => resolve(1));
-
-      if (signal) {
-        const killProc = () => {
-          wasAborted = true;
-          proc.kill("SIGTERM");
-          setTimeout(() => {
-            if (!proc.killed) proc.kill("SIGKILL");
-          }, 5000);
-        };
-        if (signal.aborted) killProc();
-        else signal.addEventListener("abort", killProc, { once: true });
-      }
-    });
-
-    return {
-      agent: agent.name,
-      exitCode: wasAborted ? 1 : exitCode,
-      output: extractFinalOutput(result.messages),
-      stderr: result.stderr,
-      turns: result.turns,
-      inputTokens: result.inputTokens,
-      outputTokens: result.outputTokens,
-      cost: result.cost,
-    };
-  } finally {
-    if (tmpFile)
-      try {
-        fs.unlinkSync(tmpFile);
-      } catch {
-        /* ignore */
-      }
-    if (tmpDir)
-      try {
-        fs.rmdirSync(tmpDir);
-      } catch {
-        /* ignore */
-      }
-  }
 }
 
 /**
- * Run a worker → reviewer chain directly. Returns the reviewer verdict.
- * This replaces the sendUserMessage → main LLM → subagent tool flow.
+ * Run a worker → reviewer chain using the pool. Returns the reviewer verdict.
+ *
+ * Both agents are spawned in the pool with unique IDs per task.
+ * After the chain completes, both agents are killed (cleaned up).
  *
  * If worktreeCwd is provided, both agents run in the worktree directory
  * instead of the main project directory (isolation for safe parallel work).
  */
 export async function runTaskChain(
+  pool: AgentPool,
+  taskId: string,
   taskPrompt: string,
   cwd: string,
   pane: TmuxPane | null,
@@ -274,97 +70,133 @@ export async function runTaskChain(
   reviewerResult: AgentResult;
   verdict: "APPROVE" | "REQUEST_CHANGES" | "BLOCK" | "ERROR";
 }> {
-  const worker = loadAgent("worker");
-  const reviewer = loadAgent("reviewer");
+  const workerConfig = loadAgentConfig("worker");
+  const reviewerConfig = loadAgentConfig("reviewer");
   const execCwd = worktreeCwd ?? cwd;
 
-  if (!worker || !reviewer) {
-    const missing = !worker ? "worker" : "reviewer";
-    const errorResult: AgentResult = {
-      agent: missing,
-      exitCode: 1,
-      output: `Agent "${missing}" not found in ~/.pi/agent/agents/`,
-      stderr: "",
-      turns: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      cost: 0,
-    };
+  if (!workerConfig || !reviewerConfig) {
+    const missing = !workerConfig ? "worker" : "reviewer";
+    const result = errorAgentResult(
+      missing,
+      `Agent "${missing}" not found in ~/.pi/agent/agents/`,
+    );
     return {
-      workerResult: errorResult,
-      reviewerResult: errorResult,
+      workerResult: result,
+      reviewerResult: result,
       verdict: "ERROR",
     };
   }
 
-  // Step 1: Worker — runs in worktree if available
-  if (pane?.active) {
-    pane.writeLine(`\n▶ worker: implementing...`);
-    if (worktreeCwd) pane.writeLine(`  cwd: ${worktreeCwd}`);
-  }
-  const workerResult = await runAgent(
-    worker,
-    taskPrompt,
-    execCwd,
-    pane,
-    signal,
-  );
+  const workerId = `${taskId}-worker`;
+  const reviewerId = `${taskId}-reviewer`;
 
-  if (workerResult.exitCode !== 0) {
-    if (pane?.active)
-      pane.writeLine(`  ✗ worker failed (exit ${workerResult.exitCode})`);
-    return { workerResult, reviewerResult: workerResult, verdict: "ERROR" };
-  }
-
-  if (pane?.active) {
-    pane.writeLine(
-      `  ✓ worker done (${workerResult.turns} turns, $${workerResult.cost.toFixed(4)})`,
-    );
+  // Abort handling — kill pool agents if signal fires
+  const abortCleanup = () => {
+    pool.kill(workerId).catch(() => {});
+    pool.kill(reviewerId).catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      return {
+        workerResult: errorAgentResult("worker", "Aborted"),
+        reviewerResult: errorAgentResult("reviewer", "Aborted"),
+        verdict: "ERROR",
+      };
+    }
+    signal.addEventListener("abort", abortCleanup, { once: true });
   }
 
-  // Step 2: Reviewer — also runs in worktree to see worker's changes
-  const reviewerPrompt =
-    `Review the changes made by the worker agent.\n\n` +
-    `Worker output:\n${workerResult.output}\n\n` +
-    `Run all quality gates (build, lint, types, tests, secret scan) and provide your verdict.`;
+  try {
+    // Step 1: Worker — spawn in pool, blocking
+    if (pane?.active) {
+      pane.writeLine(`\n▶ worker: implementing...`);
+      if (worktreeCwd) pane.writeLine(`  cwd: ${worktreeCwd}`);
+    }
 
-  if (pane?.active) pane.writeLine(`\n▶ reviewer: validating...`);
-  const reviewerResult = await runAgent(
-    reviewer,
-    reviewerPrompt,
-    execCwd,
-    pane,
-    signal,
-  );
+    let workerRpcResult: RpcPromptResult;
+    try {
+      workerRpcResult = await pool.spawn(
+        workerId,
+        workerConfig,
+        taskPrompt,
+        execCwd,
+        pane,
+      );
+    } catch (err: any) {
+      if (pane?.active) pane.writeLine(`  ✗ worker failed: ${err?.message}`);
+      const result = errorAgentResult("worker", err?.message ?? String(err));
+      return { workerResult: result, reviewerResult: result, verdict: "ERROR" };
+    }
 
-  if (pane?.active) {
-    pane.writeLine(
-      `  ✓ reviewer done (${reviewerResult.turns} turns, $${reviewerResult.cost.toFixed(4)})`,
-    );
+    const workerResult = toAgentResult("worker", workerRpcResult);
+
+    if (pane?.active) {
+      pane.writeLine(
+        `  ✓ worker done (${workerResult.turns} turns, $${workerResult.cost.toFixed(4)})`,
+      );
+    }
+
+    // Step 2: Reviewer — spawn in pool, blocking
+    const reviewerPrompt =
+      `Review the changes made by the worker agent.\n\n` +
+      `Worker output:\n${workerResult.output}\n\n` +
+      `Run all quality gates (build, lint, types, tests, secret scan) and provide your verdict.`;
+
+    if (pane?.active) pane.writeLine(`\n▶ reviewer: validating...`);
+
+    let reviewerRpcResult: RpcPromptResult;
+    try {
+      reviewerRpcResult = await pool.spawn(
+        reviewerId,
+        reviewerConfig,
+        reviewerPrompt,
+        execCwd,
+        pane,
+      );
+    } catch (err: any) {
+      if (pane?.active) pane.writeLine(`  ✗ reviewer failed: ${err?.message}`);
+      const result = errorAgentResult("reviewer", err?.message ?? String(err));
+      return { workerResult, reviewerResult: result, verdict: "ERROR" };
+    }
+
+    const reviewerResult = toAgentResult("reviewer", reviewerRpcResult);
+
+    if (pane?.active) {
+      pane.writeLine(
+        `  ✓ reviewer done (${reviewerResult.turns} turns, $${reviewerResult.cost.toFixed(4)})`,
+      );
+    }
+
+    // Parse verdict from reviewer output
+    let verdict: "APPROVE" | "REQUEST_CHANGES" | "BLOCK" | "ERROR" = "ERROR";
+    const output = reviewerResult.output.toUpperCase();
+    if (
+      output.includes("APPROVE") &&
+      !output.includes("REQUEST CHANGES") &&
+      !output.includes("BLOCK")
+    ) {
+      verdict = "APPROVE";
+    } else if (
+      output.includes("REQUEST CHANGES") ||
+      output.includes("REQUEST_CHANGES")
+    ) {
+      verdict = "REQUEST_CHANGES";
+    } else if (output.includes("BLOCK")) {
+      verdict = "BLOCK";
+    }
+
+    if (pane?.active) {
+      const icon = verdict === "APPROVE" ? "✓" : "✗";
+      pane.writeLine(`\n${icon} Verdict: ${verdict}`);
+    }
+
+    return { workerResult, reviewerResult, verdict };
+  } finally {
+    // Cleanup: kill both agents from pool
+    if (signal) {
+      signal.removeEventListener("abort", abortCleanup);
+    }
+    await pool.kill(workerId).catch(() => {});
+    await pool.kill(reviewerId).catch(() => {});
   }
-
-  // Parse verdict from reviewer output
-  let verdict: "APPROVE" | "REQUEST_CHANGES" | "BLOCK" | "ERROR" = "ERROR";
-  const output = reviewerResult.output.toUpperCase();
-  if (
-    output.includes("APPROVE") &&
-    !output.includes("REQUEST CHANGES") &&
-    !output.includes("BLOCK")
-  ) {
-    verdict = "APPROVE";
-  } else if (
-    output.includes("REQUEST CHANGES") ||
-    output.includes("REQUEST_CHANGES")
-  ) {
-    verdict = "REQUEST_CHANGES";
-  } else if (output.includes("BLOCK")) {
-    verdict = "BLOCK";
-  }
-
-  if (pane?.active) {
-    const icon = verdict === "APPROVE" ? "✓" : "✗";
-    pane.writeLine(`\n${icon} Verdict: ${verdict}`);
-  }
-
-  return { workerResult, reviewerResult, verdict };
 }
