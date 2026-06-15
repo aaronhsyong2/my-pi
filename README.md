@@ -2,11 +2,13 @@
 
 A lightweight coding agent and task orchestrator for [pi](https://github.com/badlogic/pi-mono), the minimal terminal coding harness.
 
-38 files, ~5,400 lines of TypeScript, 5 agents, 6 workflow prompts, 12 commands.
+38 files, ~5,400 lines of TypeScript, 10 agents, 18 workflow prompts, 12 commands.
 
 ## Agents
 
 Specialized agent definitions that run as isolated pi processes.
+
+### Pipeline Agents (execution chain)
 
 | Agent | Model | Purpose |
 |-------|-------|---------|
@@ -16,7 +18,21 @@ Specialized agent definitions that run as isolated pi processes.
 | **reviewer** | Sonnet | Quality gates (build, lint, types, tests, secrets), squash-commits on approval |
 | **tester** | Sonnet | TDD — writes failing tests first, mutation verification |
 
+### Domain Agents (agent-tagged plans)
+
+Ported from [claude-config](https://github.com/ayong/claude-config). Used by `/plan-team` and `/implement-team` for delegated implementation.
+
+| Agent | Model | Purpose |
+|-------|-------|---------|
+| **backend** | Sonnet | Server-side logic, APIs, services |
+| **frontend** | Sonnet | Client/UI code, components, pages |
+| **database** | Sonnet | Schema, migrations, data layer |
+| **test-writer** | Sonnet | Test writing — unit, integration, e2e |
+| **docs** | Sonnet | Documentation updates (no bash) |
+
 ## Workflow Prompts
+
+### Execution Chains (Pi-native)
 
 | Command | Chain | Use For |
 |---------|-------|---------|
@@ -26,6 +42,34 @@ Specialized agent definitions that run as isolated pi processes.
 | `/refactor <desc>` | scout → planner → worker → reviewer | Refactoring with full review |
 | `/review` | reviewer | Review recent changes |
 | `/quick <desc>` | worker → reviewer | Trivial fixes, no planning |
+
+### Agent-Delegated Workflows (ported from claude-config)
+
+| Command | Purpose | Use For |
+|---------|---------|---------|
+| `/plan-team <desc>` | Create agent-tagged implementation plan | Features with clear scope |
+| `/implement-team <plan>` | Execute plan by delegating to domain agents | After `/plan-team` produces a plan |
+
+### Idea-to-Implementation Pipeline (ported from claude-config)
+
+| Command | Purpose | Use For |
+|---------|---------|---------|
+| `/grill-me` | Stress-test a plan or design | Before committing to an approach |
+| `/grill-with-docs` | Grill against domain model, update CONTEXT.md/ADRs | When domain language matters |
+| `/to-prd` | Synthesize conversation into PRD (GitHub issue) | After grilling reaches consensus |
+| `/to-issues` | Break PRD into vertical slice issues | After PRD is published |
+| `/triage` | Classify + write agent brief on GitHub issues | Incoming bugs and feature requests |
+| `/pick-up #N` | Route triaged issue to right workflow | Starting work on an issue |
+| `/diagnose` | 6-phase bug diagnosis loop | Hard bugs and regressions |
+
+### Methodology & Architecture (ported from claude-config)
+
+| Command | Purpose | Use For |
+|---------|---------|---------|
+| `/tdd-guide` | Interactive TDD methodology (red-green-refactor) | When user drives TDD interactively |
+| `/improve-architecture` | Find deepening opportunities in codebase | Architecture improvement |
+| `/zoom-out` | Step back, get higher-level perspective | Unfamiliar code areas |
+| `/project-docs` | Manage docs/ with consistent structure | Documentation lifecycle |
 
 ## Commands
 
@@ -62,6 +106,7 @@ Specialized agent definitions that run as isolated pi processes.
 - **WIP commits** — Worker commits incrementally, reviewer squashes into one clean commit
 - **Progress tracking** — Worker writes `<TASK-ID>-progress.md` for crash recovery
 - **Stuck detection** — Tasks executing > 30min flagged on board open
+- **Domain agent delegation** — `/implement-team` delegates to specialized agents (backend, frontend, database, test-writer, docs) with scope enforcement
 
 ### Quality
 - **Reviewer gates** — Build, lint, types, tests, secret scan must all pass
@@ -117,6 +162,31 @@ After installing, run `/reload` in pi.
 
 ## Workflow
 
+### Pi-native execution
+```
+/task create Add input validation       # create task
+/board                                  # open kanban
+  p → plan task (scout → planner)
+  e → execute (worker → reviewer in worktree)
+/worker-status                          # watch live pool status
+/stats                                  # see metrics
+/pr                                     # create PR
+```
+
+### Idea-to-implementation pipeline (ported from Claude Code)
+```
+/grill-me        → stress-test the idea (conversation)
+/to-prd          → synthesize into PRD (GitHub issue)
+/to-issues       → break into vertical slices (GitHub issues)
+/triage          → classify + write agent brief (labels + comment)
+/pick-up #N      → route to right workflow:
+  ├── bug        → /diagnose (6-phase loop)
+  └── enhancement
+      ├── clear  → /plan-team → /implement-team (delegated to domain agents)
+      └── unclear → /build (interactive)
+```
+
+### Claude Code planning → Pi execution
 ```
 Claude Code (Opus):                     Pi (Sonnet/Haiku):
   /plan-tasks add rate limiting    →    /board shows tasks in Ready
@@ -124,20 +194,7 @@ Claude Code (Opus):                     Pi (Sonnet/Haiku):
                                         worker → reviewer → done
 ```
 
-Or interactively in pi:
-```
-/task create Add input validation       # create task
-/board                                  # open kanban
-  p → plan task (scout → planner)
-  e → execute (worker → reviewer in worktree)
-  x → cancel executing task
-  m → move between phases
-/worker-status                          # watch live pool status
-/stats                                  # see metrics
-/pr                                     # create PR
-```
-
-Cross-project:
+### Cross-project
 ```
 /projects                               # open project dashboard
   a → add project (fuzzy picker)
@@ -210,6 +267,11 @@ Per-project:
 ├── outcomes.jsonl         # completion metrics
 ├── memory.jsonl           # co-edit patterns
 └── .repo-map-cache.json   # file graph cache
+
+<project>/.pi/plans/       # agent-tagged plans from /plan-team
+├── feature-name.plan.md
+└── reports/
+    └── feature-name-report.md
 
 Extension modules:
 extensions/task-orchestrator/
