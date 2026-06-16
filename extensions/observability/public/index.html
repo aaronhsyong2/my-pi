@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>my-pi Observability</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- Top bar -->
+  <header id="header">
+    <div id="title-area">
+      <span class="logo">my-pi obs</span>
+      <span id="conn-status" class="conn-badge conn-connecting">connecting</span>
+    </div>
+    <div id="global-stats">
+      <span class="stat-chip" id="stat-sessions">sessions: 0</span>
+      <span class="stat-chip" id="stat-events">events: 0</span>
+      <span class="stat-chip" id="stat-tokens">tokens: 0</span>
+      <span class="stat-chip" id="stat-cost">cost: —</span>
+    </div>
+    <nav id="groupby-nav">
+      <span class="groupby-label">Group:</span>
+      <button class="groupby-btn active" data-groupby="root">Root</button>
+      <button class="groupby-btn" data-groupby="project">Project</button>
+      <button class="groupby-btn" data-groupby="flat">Flat</button>
+    </nav>
+    <nav id="view-nav">
+      <button class="view-btn active" data-view="swimlane">Swimlane</button>
+      <button class="view-btn" data-view="single">Single</button>
+    </nav>
+  </header>
+
+  <!-- Swimlane view -->
+  <div id="view-swimlane" class="view-pane active">
+    <div id="swimlane-empty" class="empty-state">
+      <p>Waiting for agents&hellip;</p>
+      <p class="empty-hint">Start a pi session to see live events here.</p>
+    </div>
+    <div id="swimlane-container"></div>
+  </div>
+
+  <!-- Single-session timeline view -->
+  <div id="view-single" class="view-pane">
+    <div id="single-toolbar">
+      <label for="session-select">Session:</label>
+      <select id="session-select">
+        <option value="">— select —</option>
+      </select>
+    </div>
+    <div id="single-empty" class="empty-state">
+      <p>Select a session above to view its timeline.</p>
+    </div>
+    <div id="timeline-container"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

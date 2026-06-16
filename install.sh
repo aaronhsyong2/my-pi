@@ -26,6 +26,7 @@ uninstall() {
 	done
 
 	rm -f "$PI_EXTENSIONS_DIR/task-orchestrator"
+	rm -f "$PI_EXTENSIONS_DIR/observability"
 	rm -f "$PI_AGENT_DIR/keybindings.json"
 
 	for f in "$REPO_DIR"/commands/*.md; do
@@ -60,6 +61,10 @@ install() {
 	rm -rf "$PI_EXTENSIONS_DIR/task-orchestrator"
 	ln -sf "$REPO_DIR/extensions/task-orchestrator" "$PI_EXTENSIONS_DIR/task-orchestrator"
 	echo "  extension: task-orchestrator"
+
+	rm -rf "$PI_EXTENSIONS_DIR/observability"
+	ln -sf "$REPO_DIR/extensions/observability" "$PI_EXTENSIONS_DIR/observability"
+	echo "  extension: observability"
 
 	# Keybindings
 	ln -sf "$REPO_DIR/keybindings.json" "$PI_AGENT_DIR/keybindings.json"
