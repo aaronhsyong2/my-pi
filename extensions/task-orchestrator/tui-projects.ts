@@ -4,8 +4,8 @@
  * Interface: /projects — bordered overlay with per-project task counts and navigation
  */
 
-import type { Focusable, Theme } from "@mariozechner/pi-tui";
-import { matchesKey } from "@mariozechner/pi-tui";
+import type { Focusable, Theme } from "@earendil-works/pi-tui";
+import { matchesKey } from "@earendil-works/pi-tui";
 import type { Phase } from "./types.js";
 import { PHASE_LABELS } from "./types.js";
 import { BoxFrame } from "./tui-frame.js";

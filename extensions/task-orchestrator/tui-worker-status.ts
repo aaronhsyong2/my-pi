@@ -6,8 +6,8 @@
  * Updates every second via TUI requestRender().
  */
 
-import type { Focusable, TUI, Theme } from "@mariozechner/pi-tui";
-import { matchesKey } from "@mariozechner/pi-tui";
+import type { Focusable, TUI, Theme } from "@earendil-works/pi-tui";
+import { matchesKey } from "@earendil-works/pi-tui";
 import type { AgentPool } from "./worker-pool/pool.js";
 import type { PoolEntry, RpcAgentState } from "./worker-pool/types.js";
 import { BoxFrame } from "./tui-frame.js";

@@ -6,7 +6,7 @@
  * Every call receives an explicit store and cwd — no singleton state.
  */
 
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { BoardAction, TaskStore } from "./types.js";
 import { PHASE_LABELS } from "./types.js";
 

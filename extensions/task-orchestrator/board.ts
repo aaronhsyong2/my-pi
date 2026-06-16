@@ -5,8 +5,8 @@
  * Renders a 4-column kanban board (archived accessible via /task list).
  */
 
-import type { Focusable, Theme } from "@mariozechner/pi-tui";
-import { matchesKey } from "@mariozechner/pi-tui";
+import type { Focusable, Theme } from "@earendil-works/pi-tui";
+import { matchesKey } from "@earendil-works/pi-tui";
 import type { BoardAction, Phase, Task } from "./types.js";
 import { PHASE_LABELS } from "./types.js";
 import { getValidTargets } from "./state-machine.js";

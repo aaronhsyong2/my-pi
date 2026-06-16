@@ -4,8 +4,8 @@
  * Interface: /stats — bordered card with bar charts for success rate, gate failures, recent tasks
  */
 
-import type { Focusable, Theme } from "@mariozechner/pi-tui";
-import { matchesKey } from "@mariozechner/pi-tui";
+import type { Focusable, Theme } from "@earendil-works/pi-tui";
+import { matchesKey } from "@earendil-works/pi-tui";
 import type { OutcomeStats } from "./outcome-store.js";
 import { BoxFrame } from "./tui-frame.js";
 

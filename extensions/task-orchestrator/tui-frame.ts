@@ -5,8 +5,8 @@
  * row, emptyRow, divider, borders, padStyled, and hintBar.
  */
 
-import type { Theme } from "@mariozechner/pi-tui";
-import { visibleWidth } from "@mariozechner/pi-tui";
+import type { Theme } from "@earendil-works/pi-tui";
+import { visibleWidth } from "@earendil-works/pi-tui";
 
 export interface HintDef {
   readonly key: string;

@@ -5,8 +5,8 @@
  * Implementation (deep): estimates tokens across categories, renders bar chart
  */
 
-import type { Focusable, Theme } from "@mariozechner/pi-tui";
-import { matchesKey } from "@mariozechner/pi-tui";
+import type { Focusable, Theme } from "@earendil-works/pi-tui";
+import { matchesKey } from "@earendil-works/pi-tui";
 import { BoxFrame } from "./tui-frame.js";
 
 export interface TokenBreakdown {

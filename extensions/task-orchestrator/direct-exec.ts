@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getAgentDir, parseFrontmatter } from "@mariozechner/pi-coding-agent";
+import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import type { AgentPool } from "./worker-pool/pool.js";
 import type { UsageStats } from "./worker-pool/types.js";
 import type { TmuxPane } from "./tmux-pane.js";

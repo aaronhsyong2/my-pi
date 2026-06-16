@@ -16,7 +16,7 @@ import * as path from "node:path";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
-} from "@mariozechner/pi-coding-agent";
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createTaskStore } from "./task-store.js";
 import { createQueueManager } from "./queue-manager.js";
