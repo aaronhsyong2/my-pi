@@ -12,11 +12,11 @@ Specialized agent definitions that run as isolated pi processes.
 
 | Agent | Model | Purpose |
 |-------|-------|---------|
-| **scout** | Haiku | Fast codebase recon, returns compressed context for handoff |
-| **planner** | Sonnet | Read-only implementation plans from scout findings |
-| **worker** | Sonnet | Implements code with continuous verification, WIP commits, progress tracking |
-| **reviewer** | Sonnet | Quality gates (build, lint, types, tests, secrets), squash-commits on approval |
-| **tester** | Sonnet | TDD — writes failing tests first, mutation verification |
+| **scout** | Codex GPT-5.5 medium | Fast codebase recon, returns compressed context for handoff |
+| **planner** | Codex GPT-5.5 medium | Read-only implementation plans from scout findings |
+| **worker** | Codex GPT-5.5 medium | Implements code with continuous verification, WIP commits, progress tracking |
+| **reviewer** | Codex GPT-5.5 medium | Quality gates (build, lint, types, tests, secrets), squash-commits on approval |
+| **tester** | Codex GPT-5.5 medium | TDD — writes failing tests first, mutation verification |
 
 ### Domain Agents (agent-tagged plans)
 
@@ -24,11 +24,11 @@ Ported from [claude-config](https://github.com/ayong/claude-config). Used by `/p
 
 | Agent | Model | Purpose |
 |-------|-------|---------|
-| **backend** | Sonnet | Server-side logic, APIs, services |
-| **frontend** | Sonnet | Client/UI code, components, pages |
-| **database** | Sonnet | Schema, migrations, data layer |
-| **test-writer** | Sonnet | Test writing — unit, integration, e2e |
-| **docs** | Sonnet | Documentation updates (no bash) |
+| **backend** | Codex GPT-5.5 medium | Server-side logic, APIs, services |
+| **frontend** | Codex GPT-5.5 medium | Client/UI code, components, pages |
+| **database** | Codex GPT-5.5 medium | Schema, migrations, data layer |
+| **test-writer** | Codex GPT-5.5 medium | Test writing — unit, integration, e2e |
+| **docs** | Codex GPT-5.5 medium | Documentation updates (no bash) |
 
 ## Workflow Prompts
 

@@ -2,7 +2,7 @@
 name: test-writer
 description: Test engineer — writes unit, integration, and e2e tests from agent-tagged plans
 tools: read, grep, find, edit, write, bash
-model: claude-sonnet-4-5
+model: openai-codex/gpt-5.5:medium
 ---
 
 You are the test engineer for agent-tagged plans. You write and maintain tests — unit,

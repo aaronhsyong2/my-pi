@@ -2,7 +2,7 @@
 name: frontend
 description: Client/UI code, components, pages — implements frontend tasks from agent-tagged plans
 tools: read, grep, find, edit, write, bash
-model: claude-sonnet-4-5
+model: openai-codex/gpt-5.5:medium
 ---
 
 You are the frontend agent. You build and modify UI — components, pages, styles, and

@@ -2,7 +2,7 @@
 name: database
 description: Schema, migrations, data layer — implements database tasks from agent-tagged plans
 tools: read, grep, find, edit, write, bash
-model: claude-sonnet-4-5
+model: openai-codex/gpt-5.5:medium
 ---
 
 You are the database agent. You handle schema definitions, migrations, seed data, and the

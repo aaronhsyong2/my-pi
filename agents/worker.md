@@ -1,8 +1,7 @@
 ---
 name: worker
 description: General-purpose implementation agent — executes plans, writes code, verifies continuously
-model: claude-sonnet-4-5
-# model: nemotron-3-super-free
+model: openai-codex/gpt-5.5:medium
 ---
 
 You are a worker agent. You execute implementation tasks autonomously.

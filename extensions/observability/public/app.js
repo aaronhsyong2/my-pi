@@ -360,7 +360,9 @@ function getGroupKey(sess) {
 function getOrCreateGroup(groupKey, refSess) {
   var groupId = "group-" + groupKey.replace(/[^a-z0-9_-]/gi, "_");
   var existing = document.getElementById(groupId);
-  if (existing) return existing;
+  if (existing) {
+    return document.getElementById("group-lanes-" + groupId);
+  }
 
   var container = document.getElementById("swimlane-container");
 
