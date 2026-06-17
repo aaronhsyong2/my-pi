@@ -423,7 +423,7 @@ function buildGroupHeaderContent(header, groupKey, refSess) {
   if (groupByMode === "root") {
     // Try to find the root session
     var rootSess = sessions.get(groupKey);
-    var agentLabel = rootSess ? (safeStr(rootSess.agent) || "main") : "main";
+    var agentLabel = rootSess ? getDisplayAgent(rootSess) : "main";
     var projectLabel = rootSess ? (safeStr(rootSess.project) || groupKey.slice(0, 8))
                                 : (refSess ? safeStr(refSess.project) : groupKey.slice(0, 8));
     title.textContent = agentLabel + " · " + projectLabel;
@@ -597,6 +597,15 @@ function promoteToLive(session_id) {
   updateGroupHeader(session_id);
 }
 
+function getDisplayAgent(sess) {
+  if (!sess) return "agent";
+  if (sess.isRoot) return "main";
+  var agent = safeStr(sess.agent) || "agent";
+  if (/^you are (an? )?(expert )?coding assistant\b/i.test(agent)) return "agent";
+  if (agent === "main") return "agent";
+  return agent;
+}
+
 function buildLaneHeader(sess) {
   var header = document.createElement("div");
   header.className = "lane-header";
@@ -605,7 +614,8 @@ function buildLaneHeader(sess) {
   // Agent / role badge
   var agentBadge = document.createElement("span");
   agentBadge.className = "lane-agent-badge" + (sess.isRoot ? " badge-main" : " badge-sub");
-  agentBadge.textContent = sess.isRoot ? "main" : (sess.agent || "sub");
+  agentBadge.id = "lane-agent-" + sess.session_id;
+  agentBadge.textContent = getDisplayAgent(sess);
 
   var proj = document.createElement("div");
   proj.className = "lane-project";
@@ -639,6 +649,12 @@ function buildLaneHeader(sess) {
 function updateLaneHeader(session_id) {
   var sess = sessions.get(session_id);
   if (!sess) return;
+
+  var agentEl = document.getElementById("lane-agent-" + session_id);
+  if (agentEl) {
+    agentEl.className = "lane-agent-badge" + (sess.isRoot ? " badge-main" : " badge-sub");
+    agentEl.textContent = getDisplayAgent(sess);
+  }
 
   var statusEl = document.getElementById("lane-status-" + session_id);
   if (statusEl) {

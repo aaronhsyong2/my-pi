@@ -245,6 +245,13 @@ html, body {
   max-height: 28px;
 }
 
+/* When collapsed, ended lanes must not contribute horizontal intrinsic width.
+   Otherwise each retired subagent widens its project/root group and creates a
+   growing blank gap before the next group. */
+.ended-drawer.collapsed .ended-drawer-lanes {
+  display: none;
+}
+
 .ended-drawer-toggle {
   display: flex;
   align-items: center;

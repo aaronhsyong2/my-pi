@@ -315,23 +315,34 @@ const KNOWN_AGENTS = [
 
 /** Derive a human-readable agent label from the session's system prompt. */
 function deriveAgentLabel(systemPrompt: string | undefined): string {
+  const explicitAgent = process.env["OBS_AGENT"]?.trim();
+  if (explicitAgent) return explicitAgent.slice(0, 40);
+
   if (!systemPrompt) return "main";
-  const head = systemPrompt.slice(0, 600).toLowerCase();
+  const prompt = systemPrompt.slice(0, 8192).toLowerCase();
   for (const k of KNOWN_AGENTS) {
     if (
-      head.includes(`you are the ${k}`) ||
-      head.includes(`you are a ${k}`) ||
-      head.includes(`# ${k}`) ||
-      head.includes(`${k} agent`)
+      prompt.includes(`you are the ${k}`) ||
+      prompt.includes(`you are a ${k}`) ||
+      prompt.includes(`# ${k}`) ||
+      prompt.includes(`${k} agent`)
     ) {
       return k;
     }
   }
   for (const k of KNOWN_AGENTS) {
-    if (head.includes(k)) return k;
+    if (prompt.includes(k)) return k;
   }
+
   const firstLine = systemPrompt.split("\n").map((l) => l.trim()).find(Boolean);
-  return firstLine ? firstLine.replace(/^#+\s*/, "").slice(0, 40) : "main";
+  if (!firstLine) return "main";
+
+  // The default pi system prompt starts with generic text like this; using it as
+  // a lane label makes every session look identical. Treat generic fallbacks as
+  // unknown and let session_start root/subagent handling choose a concise label.
+  const normalized = firstLine.replace(/^#+\s*/, "").trim();
+  if (/^you are (an? )?(expert )?coding assistant\b/i.test(normalized)) return "main";
+  return normalized.slice(0, 40);
 }
 
 /** Resolve {systemPrompt, model, agent} from the session context. Never throws. */
@@ -514,9 +525,13 @@ export default function (pi: ExtensionAPI): void {
         heartbeatTimer: null,
       };
 
-      // Resolve agent identity (system prompt → agent label, model), then patch.
+      // Resolve agent identity (explicit OBS_AGENT/env → system prompt → fallback),
+      // then patch. Root sessions are always labelled "main"; otherwise a generic
+      // "main" fallback means "unknown subagent", not a real main lane.
       const identity = await deriveIdentity(ctx);
-      session = { ...session, agent: identity.agent, model: identity.model };
+      const displayAgent = isRoot ? "main" : identity.agent === "main" ? "agent" : identity.agent;
+      const displayIdentity = { ...identity, agent: displayAgent };
+      session = { ...session, agent: displayAgent, model: identity.model };
 
       // Ensure collector is running before emitting anything
       await ensureCollectorRunning();
@@ -526,7 +541,7 @@ export default function (pi: ExtensionAPI): void {
         session_id,
         project,
         pid: process.pid,
-        agent: identity.agent,
+        agent: displayAgent,
         root,
         is_root: isRoot,
       } as RegisterMsg);
@@ -543,7 +558,7 @@ export default function (pi: ExtensionAPI): void {
       pushEvent(startEvent);
 
       // Emit boot_snapshot
-      pushEvent(buildBootSnapshot(ctx, identity));
+      pushEvent(buildBootSnapshot(ctx, displayIdentity));
 
       // Flush timer: POST /events every 500 ms
       const flushTimer = setInterval(() => {
